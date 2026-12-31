@@ -28,29 +28,38 @@ const ALLOWED = [
   /^\d+\+[A-Za-z0-9-]+@users\.noreply\.github\.com$/, // GitHub per-account masked address
   /^[A-Za-z0-9-]+@users\.noreply\.github\.com$/, // older GitHub masked form
   /^noreply@github\.com$/, // GitHub's own web-UI commits and merges
-  /^noreply@anthropic\.com$/, // Co-Authored-By on assisted commits
 ];
 
-const isAllowed = (email) => ALLOWED.some((re) => re.test(email));
+/**
+ * Before this instant (committer date), a commit could carry a service's no-reply address as its
+ * author, committer or co-author. Pushed history is never rewritten, so those commits keep it. A
+ * commit made from this instant on may carry only the shapes above.
+ */
+const EARLIER_RULE_UNTIL = Date.parse('2026-12-31T00:00:00Z');
+const SERVICE_NOREPLY = /^noreply@[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}$/;
+
+const isAllowed = (email, committed) =>
+  ALLOWED.some((re) => re.test(email)) ||
+  (Date.parse(committed) < EARLIER_RULE_UNTIL && SERVICE_NOREPLY.test(email));
 const git = (args, cwd) => execFileSync('git', args, { cwd, encoding: 'utf8' });
 
 const UNIT = '\x1f';
 const RECORD = '\x1e';
 
 function inspect(range, cwd) {
-  const args = ['log', `--format=%H${UNIT}%ae${UNIT}%ce${UNIT}%s`];
+  const args = ['log', `--format=%H${UNIT}%ae${UNIT}%ce${UNIT}%cI${UNIT}%s`];
   args.push(range || '--all');
   const out = git(args, cwd).trim();
   if (!out) return [];
 
   const problems = [];
   for (const line of out.split('\n')) {
-    const [sha, authorEmail, committerEmail, subject] = line.split(UNIT);
+    const [sha, authorEmail, committerEmail, committed, subject] = line.split(UNIT);
     for (const [role, email] of [
       ['author', authorEmail],
       ['committer', committerEmail],
     ]) {
-      if (!isAllowed(email)) problems.push({ sha, role, email, subject });
+      if (!isAllowed(email, committed)) problems.push({ sha, role, email, subject });
     }
   }
   return problems;
@@ -58,14 +67,14 @@ function inspect(range, cwd) {
 
 /** Co-authored-by trailers carry addresses too, and those get pasted in by hand. */
 function inspectTrailers(range, cwd) {
-  const args = ['log', `--format=%H${UNIT}%B${RECORD}`];
+  const args = ['log', `--format=%H${UNIT}%cI${UNIT}%B${RECORD}`];
   args.push(range || '--all');
   const problems = [];
   for (const chunk of git(args, cwd).split(RECORD)) {
-    const [sha, body] = chunk.split(UNIT);
+    const [sha, committed, body] = chunk.split(UNIT);
     if (!sha || !body) continue;
     for (const match of body.matchAll(/^\s*co-authored-by:.*<([^>]+)>/gim)) {
-      if (!isAllowed(match[1])) {
+      if (!isAllowed(match[1], committed)) {
         problems.push({ sha: sha.trim(), role: 'co-author trailer', email: match[1], subject: '' });
       }
     }
@@ -122,8 +131,46 @@ function selfTest() {
       return false;
     }
 
+
+    // The earlier rule, by committer date: a service's no-reply address, and only before the cutoff.
+    const commitBy = (iso, email, message) =>
+      execFileSync('git', ['-c', `user.email=${email}`, 'commit', '-q', '--allow-empty', '-m', message], {
+        cwd: dir,
+        env: { ...process.env, GIT_COMMITTER_DATE: iso, GIT_AUTHOR_DATE: iso },
+      });
+    const last = () => `${git(['rev-parse', 'HEAD'], dir).trim()}^!`;
+    const before = '2026-12-20T12:00:00Z';
+    const after = '2027-01-02T12:00:00Z';
+    const masked = '1234+control@users.noreply.github.com';
+    commitBy(before, 'noreply@example.com', 'old');
+    if (inspect(last(), dir).length !== 0) {
+      console.error('SELF-TEST FAILED: a no-reply author before the cutoff was refused');
+      return false;
+    }
+    commitBy(after, 'noreply@example.com', 'new');
+    if (inspect(last(), dir).length === 0) {
+      console.error('SELF-TEST FAILED: a no-reply author after the cutoff was NOT caught');
+      return false;
+    }
+    commitBy(before, masked, 'old\n\nCo-authored-by: A <noreply@example.com>');
+    if (inspectTrailers(last(), dir).length !== 0) {
+      console.error('SELF-TEST FAILED: a no-reply co-author before the cutoff was refused');
+      return false;
+    }
+    commitBy(after, masked, 'new\n\nCo-authored-by: A <noreply@example.com>');
+    if (inspectTrailers(last(), dir).length === 0) {
+      console.error('SELF-TEST FAILED: a no-reply co-author after the cutoff was NOT caught');
+      return false;
+    }
+    commitBy(before, masked, 'old\n\nCo-authored-by: A <real.person@example.org>');
+    if (inspectTrailers(last(), dir).length === 0) {
+      console.error('SELF-TEST FAILED: a real co-author before the cutoff was NOT caught');
+      return false;
+    }
+
     console.log('self-test OK — masked passes; a real address in author metadata fails;');
-    console.log('               a real address in a co-author trailer fails.');
+    console.log('               a real address in a co-author trailer fails;');
+    console.log('               a no-reply address passes only on a commit before the cutoff.');
     return true;
   } finally {
     rmSync(dir, { recursive: true, force: true });

@@ -34,6 +34,7 @@ truncating seconds cannot move a calendar date.
 from __future__ import annotations
 
 from datetime import datetime, time
+from functools import lru_cache
 
 #: Day names a plan may state, in week order. **The index IS the weekday index
 #: `datetime.weekday()` returns**, which is what lets a stated day become a real
@@ -81,11 +82,15 @@ def parse_limit(raw: dict, key: str, where: str) -> time:
     return parsed
 
 
+@lru_cache(maxsize=256)
 def local_minute(instant: datetime, timezone) -> datetime:
     """The stay's local wall clock, truncated to the minute it falls in.
 
     Truncation, never rounding: 09:00:59 is in the minute 09:00, and a customer
     who arrived during the 09:00 minute arrived at nine. Applied to the STAY only
     -- see this module's header for why the limit is refused instead.
+
+    Kept for the last few instants asked: every window a stay meets asks for the
+    same two readings, and a datetime is never changed once made.
     """
     return instant.astimezone(timezone).replace(second=0, microsecond=0)

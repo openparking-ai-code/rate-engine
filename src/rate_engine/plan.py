@@ -26,14 +26,14 @@ dependency.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from .currency import excluded_reason, is_known
 from .money import refuse_non_integer_money
-from .rules import RULE_TYPES, Rule, build_rule
-from .stages import ADJUST, RESOLVING
+from .rules import NEEDS_OCCUPANCY, RULE_TRAITS, RULE_TYPES, Rule, build_rule
+from .stages import ADJUST, RESOLVING, STAGES
 
 
 class InvalidPlan(ValueError):
@@ -98,6 +98,33 @@ RESOLUTION_MODES: tuple[str, ...] = ("cheapest_wins", "stated_order")
 #: Required-and-nullable, like `max_duration_minutes` and `week_starts_on`: a
 #: field that may simply be absent is a field somebody forgets while believing
 #: they set it. A plan with fewer than two adjustments writes null.
+
+#: How large a plan may be. Each is far above any garage's plan -- a real plan
+#: holds a handful of rules over a handful of space classes -- and each exists
+#: because the work a plan causes grows with it: `validate-plan` probes every
+#: space class, and a fill rule's threshold is an axis of its own. A plan over one
+#: is refused whole, naming the field, never read in part: the part left out would
+#: be a price nobody stated. The dates one window may list are bounded where they
+#: are read, `rules.time_window.MAX_DATES_PER_RULE`.
+#:
+#: Space classes: a garage names a few kinds of space (standard, VIP, reserved,
+#: electric, oversize); a hundred is far beyond any of them.
+MAX_SPACE_CLASSES = 100
+#: Rules: a rich plan holds tens. The heaviest plan the tests price holds 803
+#: (F64), and it loads.
+MAX_RULES = 1_000
+#: Fill rules, each stating one threshold: a garage states one, or one per class
+#: or per level of busy.
+MAX_FILL_RULES = 100
+
+
+def _too_large(field: str, count: int, limit: int, what: str) -> InvalidPlan:
+    return InvalidPlan(
+        f"{field} holds {count} {what}; a plan may hold at most {limit}. The plan is "
+        "refused whole rather than read in part: the part left out would be a price "
+        "nobody stated."
+    )
+
 
 PLAN_KEYS: frozenset[str] = frozenset(
     {
@@ -250,9 +277,41 @@ class Plan:
     adjust_order: tuple[str, ...] | None
     rules: tuple[Rule, ...]
     decisions: tuple[dict, ...]
+    #: The rules of each stage, in plan order, found once: every probe of
+    #: `validate-plan` and every pass of a quote asks for a stage's rules. Derived
+    #: here, never stated, and no part of what a plan is equal to.
+    _by_stage: dict[str, tuple[Rule, ...]] = field(
+        init=False, repr=False, compare=False, default_factory=dict
+    )
+    #: The rules that read the occupancy figure, stage by stage, found once too.
+    _reads_occupancy: tuple[Rule, ...] = field(
+        init=False, repr=False, compare=False, default=()
+    )
+
+    def __post_init__(self) -> None:
+        by_stage: dict[str, list[Rule]] = {}
+        for rule in self.rules:
+            by_stage.setdefault(rule.stage, []).append(rule)
+        object.__setattr__(
+            self, "_by_stage", {stage: tuple(rules) for stage, rules in by_stage.items()}
+        )
+        object.__setattr__(
+            self,
+            "_reads_occupancy",
+            tuple(
+                rule
+                for stage in STAGES
+                for rule in by_stage.get(stage, ())
+                if NEEDS_OCCUPANCY in RULE_TRAITS[rule.type]
+            ),
+        )
 
     def rules_for_stage(self, stage: str) -> tuple[Rule, ...]:
-        return tuple(rule for rule in self.rules if rule.stage == stage)
+        return self._by_stage.get(stage, ())
+
+    def reads_occupancy(self) -> tuple[Rule, ...]:
+        """The rules that read how full the garage was at entry, stage by stage."""
+        return self._reads_occupancy
 
 
 def load_plan(document: object, where: str = "plan") -> Plan:
@@ -325,12 +384,19 @@ def load_plan(document: object, where: str = "plan") -> Plan:
         raise InvalidPlan(f"{where}.space_classes must be a non-empty list of strings.")
     if len(set(space_classes)) != len(space_classes):
         raise InvalidPlan(f"{where}.space_classes contains a duplicate.")
+    if len(space_classes) > MAX_SPACE_CLASSES:
+        raise _too_large(
+            f"{where}.space_classes", len(space_classes), MAX_SPACE_CLASSES, "space classes"
+        )
 
     resolution = _resolution(document, where)
 
     raw_rules = document["rules"]
     if not isinstance(raw_rules, list) or not raw_rules:
         raise InvalidPlan(f"{where}.rules must be a non-empty list.")
+    # Counted before a rule is built, so a plan over the limit costs nothing more.
+    if len(raw_rules) > MAX_RULES:
+        raise _too_large(f"{where}.rules", len(raw_rules), MAX_RULES, "rules")
     rules = tuple(
         build_rule(raw, tuple(space_classes), f"{where}.rules[{i}]")
         for i, raw in enumerate(raw_rules)
@@ -340,6 +406,9 @@ def load_plan(document: object, where: str = "plan") -> Plan:
         if rule.id in seen:
             raise InvalidPlan(f"{where}.rules contains two rules with id {rule.id!r}.")
         seen.add(rule.id)
+    fills = sum(1 for rule in rules if NEEDS_OCCUPANCY in RULE_TRAITS[rule.type])
+    if fills > MAX_FILL_RULES:
+        raise _too_large(f"{where}.rules", fills, MAX_FILL_RULES, "fill rules")
 
     _check_stated_orders(resolution, rules, where)
 
@@ -411,4 +480,14 @@ def load_plan(document: object, where: str = "plan") -> Plan:
     )
 
 
-__all__ = ["InvalidPlan", "Plan", "load_plan", "parse_instant", "RESOLUTION_MODES", "RULE_TYPES"]
+__all__ = [
+    "InvalidPlan",
+    "MAX_FILL_RULES",
+    "MAX_RULES",
+    "MAX_SPACE_CLASSES",
+    "Plan",
+    "load_plan",
+    "parse_instant",
+    "RESOLUTION_MODES",
+    "RULE_TYPES",
+]

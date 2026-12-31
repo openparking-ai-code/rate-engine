@@ -154,7 +154,25 @@ def _owned_names() -> dict[str, set[str]]:
         "engine line code": {SPECIAL_USED, TIME_BASED_USED, RESOLVED},
         # The engine's one stated limit (F62), read off the module that holds it.
         "engine constant": {name for name in ("MAX_STAY_DAYS",) if hasattr(engine, name)},
+        # How large a plan may be (F81) and what the HTTP door allows one request
+        # (F83), read off the modules that hold the limits.
+        "limit": _limits(),
     }
+
+
+def _limits() -> set[str]:
+    from rate_engine import plan, service, validator
+    from rate_engine.rules import time_window
+
+    held = {
+        plan: ("MAX_SPACE_CLASSES", "MAX_RULES", "MAX_FILL_RULES"),
+        time_window: ("MAX_DATES_PER_RULE",),
+        validator: ("MAX_CHECK_WORK", "check_work"),
+        # And what the HTTP door allows one request (F58, F83).
+        service: ("MAX_BODY_BYTES", "SOCKET_TIMEOUT_SECONDS", "REQUEST_DEADLINE_SECONDS",
+                  "MAX_HANDLER_THREADS"),
+    }
+    return {name for module, names in held.items() for name in names if hasattr(module, name)}
 
 
 def _response_fields() -> set[str]:

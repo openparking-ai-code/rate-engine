@@ -46,7 +46,6 @@ from .findings import (
 from .percent import percent_text
 from .plan import InvalidPlan, Plan
 from .rules import (
-    NEEDS_OCCUPANCY,
     ON_THE_TIME_CHARGE,
     ONE_PER_STAY,
     RULE_ACCRUALS,
@@ -102,6 +101,23 @@ QUALIFIERS = {
 }
 
 
+#: The rule types whose answer to "does this rule qualify?" turns on the stay's
+#: space class, its length and the occupancy figure at entry, and on nothing else:
+#: not the day, not the time. Named one by one, so a type added later is asked on
+#: every stay until it is put here on purpose. `validate-plan` asks these once for
+#: each class, length and figure it probes, and reuses the answer on every date
+#: and entry time (`_Qualified`'s `memo`).
+SAME_ON_EVERY_DAY: frozenset[str] = frozenset(
+    {"increment", "grace", "daily_max", "weekly_max", "space_surcharge", "fill_level"}
+)
+
+#: The rule types whose own conditions read the stay's entry and exit and nothing of
+#: its class beyond whether the rule covers it, by the function that asks them with
+#: the class left aside. `validate-plan` probes every class and figure of one entry
+#: and exit together, and asks these once for all of them (`_Qualified`'s `memo`).
+SAME_FOR_EVERY_CLASS = {"time_window": time_window_rule.holds}
+
+
 class _Qualified:
     """Which of the plan's rules qualify for this stay: asked ONCE a quote.
 
@@ -125,9 +141,18 @@ class _Qualified:
     every pass carries the same line.
     """
 
-    def __init__(self, plan: Plan, stay: Stay) -> None:
+    def __init__(self, plan: Plan, stay: Stay, memo: dict | None = None) -> None:
         self._plan = plan
         self._stay = stay
+        # `validate-plan`'s answers for the rules of SAME_ON_EVERY_DAY, kept across
+        # its probes, and what they are kept by; a quote passes none and asks every
+        # rule.
+        self._memo = memo
+        self._kept_by = (
+            None
+            if memo is None
+            else (stay.space_class, stay.duration_minutes, stay.occupancy_at_entry_bp)
+        )
         self._rules: dict[str, tuple] = {}
         self._at: dict[str, tuple] = {}
         self._ids: dict[str, frozenset[str]] = {}
@@ -147,9 +172,9 @@ class _Qualified:
     def at(self, stage: str) -> tuple:
         """The rules at `stage` that qualify for the stay, in plan order."""
         if stage not in self._at:
-            found = tuple(_qualifying(self._plan, self._stay, stage))
-            self._at[stage] = found
-            self._ids[stage] = frozenset(rule.id for rule in found)
+            self._at[stage] = tuple(
+                _qualifying(self._plan, self._stay, stage, self._memo, self._kept_by)
+            )
         return self._at[stage]
 
     def has(self, rule) -> bool:
@@ -157,8 +182,7 @@ class _Qualified:
         whole rules."""
         ids = self._ids.get(rule.stage)
         if ids is None:
-            self.at(rule.stage)
-            ids = self._ids[rule.stage]
+            ids = self._ids[rule.stage] = frozenset(r.id for r in self.at(rule.stage))
         return rule.id in ids
 
     def why_not(self, rule) -> list[Line]:
@@ -616,35 +640,100 @@ def select_plan(plans: list[Plan], stay: Stay) -> Plan:
     return tied[0]
 
 
-def _qualifying(plan: Plan, stay: Stay, stage: str):
-    out = []
-    for rule in plan.rules_for_stage(stage):
-        if QUALIFIERS[rule.type](rule, stay, plan):
-            out.append(rule)
-    return out
+def _qualifying(
+    plan: Plan, stay: Stay, stage: str, memo: dict | None = None, kept_by: tuple = ()
+):
+    rules = plan.rules_for_stage(stage)
+    if memo is None:
+        out = []
+        for rule in rules:
+            if QUALIFIERS[rule.type](rule, stay, plan):
+                out.append(rule)
+        return out
+    # `validate-plan`: each rule's answer as one bit, by its place in the stage. What
+    # the SAME_ON_EVERY_DAY rules answer, which SAME_FOR_EVERY_CLASS rules cover the
+    # class, and which rules must be asked on every stay, are kept for each class,
+    # length and figure.
+    key = (stage, *kept_by)
+    known = memo.get(key)
+    if known is None:
+        answered = covered = asked = 0
+        for place, rule in enumerate(rules):
+            if rule.type in SAME_ON_EVERY_DAY:
+                if QUALIFIERS[rule.type](rule, stay, plan):
+                    answered |= 1 << place
+            elif rule.type in SAME_FOR_EVERY_CLASS:
+                if rule.covers(stay.space_class):
+                    covered |= 1 << place
+            else:
+                asked |= 1 << place
+        known = memo[key] = (answered, covered, asked)
+    found, covered, asked = known
+    if covered:
+        # The SAME_FOR_EVERY_CLASS rules' own conditions, for this entry and exit:
+        # asked for the first stay with them and reused while they stay the same.
+        last = memo.get(("held", stage))
+        if last is not None and last[0] == stay.entry_at and last[1] == stay.exit_at:
+            held = last[2]
+        else:
+            held = 0
+            for place, rule in enumerate(rules):
+                if rule.type in SAME_FOR_EVERY_CLASS and SAME_FOR_EVERY_CLASS[rule.type](
+                    rule, stay, plan
+                ):
+                    held |= 1 << place
+            memo[("held", stage)] = (stay.entry_at, stay.exit_at, held)
+        found |= held & covered
+    if asked:
+        for place, rule in enumerate(rules):
+            if asked >> place & 1 and QUALIFIERS[rule.type](rule, stay, plan):
+                found |= 1 << place
+    # The rules a set of bits names, in plan order, made once for each set.
+    rules_named = memo.get(("found", stage, found))
+    if rules_named is None:
+        rules_named = memo[("found", stage, found)] = tuple(
+            rule for place, rule in enumerate(rules) if found >> place & 1
+        )
+    return rules_named
 
 
-def find_gaps(plan: Plan, stay: Stay, qualified: _Qualified | None = None) -> list[Finding]:
+def _unseen(seen, code: str, rule_ids: tuple[str, ...] = ()) -> bool:
+    """Whether a finding is still to be written: always, unless `seen` holds it.
+
+    `seen` is what a caller that asks about many stays has already written, keyed
+    by (code, rule_ids) -- `validate-plan`, which keeps the first stay that found
+    each finding and no other. A finding it holds is not built again, so its
+    sentence is written once however many probes find it, and what a probe costs
+    is what deciding it costs. A quote passes none and is given every finding.
+    """
+    return seen is None or (code, rule_ids) not in seen
+
+
+def find_gaps(
+    plan: Plan, stay: Stay, qualified: _Qualified | None = None, seen=None
+) -> list[Finding]:
     """Every reason this plan cannot price this stay, keyed by identifier.
 
     Called by the engine before it prices anything and by the validator over a
     matrix of stays. ONE function, so the sentence an owner reads in
     `validate-plan` and the sentence in a refusal cannot drift. `qualified` is
-    the quote's own answer to which rules qualify (`_Qualified`); the validator
-    passes none and one is made here.
+    the quote's own answer to which rules qualify (`_Qualified`); without one,
+    one is made here. `seen` leaves out the findings a caller has already
+    written (`_unseen`).
     """
     findings: list[Finding] = []
 
     if stay.space_class not in plan.space_classes:
-        findings.append(
-            Finding(
-                code=GAP_UNDECLARED_SPACE_CLASS,
-                text=(
-                    f"the plan does not declare a space class {stay.space_class!r} "
-                    f"(it declares: {', '.join(plan.space_classes)})"
-                ),
+        if _unseen(seen, GAP_UNDECLARED_SPACE_CLASS):
+            findings.append(
+                Finding(
+                    code=GAP_UNDECLARED_SPACE_CLASS,
+                    text=(
+                        f"the plan does not declare a space class {stay.space_class!r} "
+                        f"(it declares: {', '.join(plan.space_classes)})"
+                    ),
+                )
             )
-        )
         # Everything below asks which rules cover a class the plan has never
         # heard of. Answering that would be guessing.
         return findings
@@ -656,12 +745,9 @@ def find_gaps(plan: Plan, stay: Stay, qualified: _Qualified | None = None) -> li
         # make the figure unnecessary, because the fill rule raises whichever
         # charge priced the time.
         needing = tuple(
-            rule.id
-            for stage in STAGES
-            for rule in plan.rules_for_stage(stage)
-            if NEEDS_OCCUPANCY in RULE_TRAITS[rule.type] and rule.covers(stay.space_class)
+            rule.id for rule in plan.reads_occupancy() if rule.covers(stay.space_class)
         )
-        if needing:
+        if needing and _unseen(seen, GAP_NO_OCCUPANCY_AT_ENTRY, needing):
             findings.append(
                 Finding(
                     code=GAP_NO_OCCUPANCY_AT_ENTRY,
@@ -680,48 +766,58 @@ def find_gaps(plan: Plan, stay: Stay, qualified: _Qualified | None = None) -> li
         # asked by `_the_cheapest_way`, which uses it only when it can.
         return findings
 
-    return findings + _time_based_gaps(plan, stay, qualified)
+    return findings + _time_based_gaps(plan, stay, qualified, seen)
 
 
-def _time_based_gaps(plan: Plan, stay: Stay, qualified: _Qualified) -> list[Finding]:
+def _time_based_gaps(plan: Plan, stay: Stay, qualified: _Qualified, seen=None) -> list[Finding]:
     """Why the time-based rate ALONE cannot price this stay. Empty when it can."""
     findings: list[Finding] = []
     accumulate = qualified.rules(ACCUMULATE)
-    covering = [r for r in accumulate if r.covers(stay.space_class)]
+    memo = qualified._memo
+    covering = None if memo is None else memo.get(("covering", stay.space_class))
+    if covering is None:
+        covering = [r for r in accumulate if r.covers(stay.space_class)]
+        if memo is not None:
+            memo[("covering", stay.space_class)] = covering
     qualifying = qualified.at(ACCUMULATE)
 
     if not covering:
-        findings.append(
-            Finding(
-                code=GAP_NO_ACCUMULATE_RULE,
-                text=(
-                    f"nothing prices the time for a {stay.space_class!r} space: no "
-                    "time-based rule covers that class and no special rate qualified"
-                ),
+        if _unseen(seen, GAP_NO_ACCUMULATE_RULE):
+            findings.append(
+                Finding(
+                    code=GAP_NO_ACCUMULATE_RULE,
+                    text=(
+                        f"nothing prices the time for a {stay.space_class!r} space: no "
+                        "time-based rule covers that class and no special rate qualified"
+                    ),
+                )
             )
-        )
     elif not qualifying:
-        ceilings = sorted(
-            r.params["max_duration_minutes"]
-            for r in covering
-            if r.params.get("max_duration_minutes") is not None
-        )
-        limit = ceilings[-1] if ceilings else None
-        findings.append(
-            Finding(
-                code=GAP_STAY_EXCEEDS_MAX_DURATION,
-                text=(
-                    f"nothing prices a stay of {stay.duration_minutes} minutes for a "
-                    f"{stay.space_class!r} space: the longest time-based rule covering "
-                    f"it stops at {limit} minutes"
-                ),
-                rule_ids=tuple(r.id for r in covering),
+        rule_ids = tuple(r.id for r in covering)
+        if _unseen(seen, GAP_STAY_EXCEEDS_MAX_DURATION, rule_ids):
+            ceilings = sorted(
+                r.params["max_duration_minutes"]
+                for r in covering
+                if r.params.get("max_duration_minutes") is not None
             )
-        )
+            limit = ceilings[-1] if ceilings else None
+            findings.append(
+                Finding(
+                    code=GAP_STAY_EXCEEDS_MAX_DURATION,
+                    text=(
+                        f"nothing prices a stay of {stay.duration_minutes} minutes for a "
+                        f"{stay.space_class!r} space: the longest time-based rule "
+                        f"covering it stops at {limit} minutes"
+                    ),
+                    rule_ids=rule_ids,
+                )
+            )
     return findings
 
 
-def find_conflicts(plan: Plan, stay: Stay, qualified: _Qualified | None = None) -> list[Finding]:
+def find_conflicts(
+    plan: Plan, stay: Stay, qualified: _Qualified | None = None, seen=None
+) -> list[Finding]:
     """More than one rule qualifying at one stage -- and it means three things.
 
     **This function used to report a conflict whenever more than one rule
@@ -742,42 +838,56 @@ def find_conflicts(plan: Plan, stay: Stay, qualified: _Qualified | None = None) 
     * COMPOSING, ORDER-DEPENDENT -- both apply and the order changes the money,
       so the PLAN must state the order and a plan that has not is refused.
 
-    `qualified` is the quote's own answer to which rules qualify, as for
-    `find_gaps`; the validator passes none.
+    `qualified` is the quote's own answer to which rules qualify, and `seen`
+    the findings a caller has already written, as for `find_gaps`.
     """
     if qualified is None:
         qualified = _Qualified(plan, stay)
     findings: list[Finding] = []
+    memo = qualified._memo
     for stage in STAGES:
         qualifying = qualified.at(stage)
-        one_per_stay = [r for r in qualifying if ONE_PER_STAY in RULE_TRAITS[r.type]]
+        if memo is None:
+            one_per_stay = [r for r in qualifying if ONE_PER_STAY in RULE_TRAITS[r.type]]
+        else:
+            # `validate-plan`: a stage's qualifying rules are one kept tuple for each
+            # set of them, so which of them are one-per-stay is worked out once a set.
+            one_per_stay = memo.get(("one per stay", id(qualifying)))
+            if one_per_stay is None:
+                one_per_stay = memo[("one per stay", id(qualifying))] = [
+                    r for r in qualifying if ONE_PER_STAY in RULE_TRAITS[r.type]
+                ]
         if len(one_per_stay) > 1:
             # Not an order the plan forgot to state: two fill rules raising one
             # charge are two answers to the same question, and an order would
             # charge both. Reported whatever `adjust_order` says.
             ids = tuple(r.id for r in one_per_stay)
-            findings.append(
-                Finding(
-                    code=CONFLICT_OVERLAPPING_FILL_RULES,
-                    text=(
-                        f"{len(ids)} fill rules ({', '.join(ids)}) all apply to a "
-                        f"{stay.space_class!r} space at "
-                        f"{percent_text(stay.occupancy_at_entry_bp)} full; the plan "
-                        "states "
-                        "one fill rule per space class"
-                    ),
-                    rule_ids=ids,
+            if _unseen(seen, CONFLICT_OVERLAPPING_FILL_RULES, ids):
+                findings.append(
+                    Finding(
+                        code=CONFLICT_OVERLAPPING_FILL_RULES,
+                        text=(
+                            f"{len(ids)} fill rules ({', '.join(ids)}) all apply to a "
+                            f"{stay.space_class!r} space at "
+                            f"{percent_text(stay.occupancy_at_entry_bp)} full; the plan "
+                            "states "
+                            "one fill rule per space class"
+                        ),
+                        rule_ids=ids,
+                    )
                 )
-            )
         if len(qualifying) > 1:
-            finding = _conflict_at(plan, stay, stage, qualifying)
+            finding = _conflict_at(plan, stay, stage, qualifying, seen)
             if finding is not None:
                 findings.append(finding)
     return findings
 
 
-def _conflict_at(plan: Plan, stay: Stay, stage: str, qualifying: list) -> Finding | None:
-    """What more than one qualifying rule MEANS at this stage. None means nothing."""
+def _conflict_at(
+    plan: Plan, stay: Stay, stage: str, qualifying: list, seen=None
+) -> Finding | None:
+    """What more than one qualifying rule MEANS at this stage. None means nothing,
+    or nothing a caller has not already written (`seen`, `_unseen`)."""
     ids = tuple(r.id for r in qualifying)
     if stage in RESOLVING:
         # Never a conflict. A TERMINAL rule wins outright by what its type is; else
@@ -787,6 +897,8 @@ def _conflict_at(plan: Plan, stay: Stay, stage: str, qualifying: list) -> Findin
         # left to refuse here.
         return None
     if stage in COMPOSING_ORDER_DEPENDENT and plan.adjust_order is None:
+        if not _unseen(seen, CONFLICT_UNORDERED_ADJUSTMENTS, ids):
+            return None
         return Finding(
             code=CONFLICT_UNORDERED_ADJUSTMENTS,
             text=(
@@ -1039,8 +1151,8 @@ PER_PART = "per_part"
 
 
 #: The most single pricings of the specials (one order, one place of the fill
-#: rule) a whole quote may spend looking for the cheapest order. Claude's
-#: choice, not the owner's. Past it, each way not yet priced takes one order --
+#: rule) a whole quote may spend looking for the cheapest order. A default
+#: chosen in building, not a decided rule. Past it, each way not yet priced takes one order --
 #: the specials in rule id order, the fill rule last -- and its receipt says the
 #: limit was reached. It keeps a plan with many flat specials applying, five
 #: percentage specials and the fill rule to well under a second a quote.

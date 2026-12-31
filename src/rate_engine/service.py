@@ -23,7 +23,11 @@ persistence. A plan arrives on the call and is gone when the response is written
 
 from __future__ import annotations
 
+import io
 import json
+import socket
+import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from .contract import (
@@ -40,10 +44,57 @@ from .rules import RULE_TYPES
 #: a few kilobytes; anything at this size is a mistake or an attempt.
 MAX_BODY_BYTES = 1 << 20
 
-#: Seconds a connection may wait on one read or write before it is closed. A
-#: caller that stops sending part-way through a body would otherwise hold its
-#: thread for as long as it keeps the connection open.
+#: Seconds a connection may wait on ONE read or write before it is closed. That
+#: closes a caller that stops sending part-way through a request; it does not
+#: bound how long a request may take, because every byte that arrives starts the
+#: wait again, so a caller sending a byte now and then would hold its thread for
+#: as long as it kept going. The whole request is bounded by
+#: `REQUEST_DEADLINE_SECONDS`.
 SOCKET_TIMEOUT_SECONDS = 30
+
+#: Seconds a caller has to send its whole request -- the request line, the
+#: headers and the body -- from the moment its request is first read. Every read
+#: waits at most what is left of it, and once it has passed the connection is
+#: closed, as one whose read timed out always was. A request of the largest size
+#: this door reads arrives in well under a second on the networks its callers
+#: share with it; this is far above that.
+REQUEST_DEADLINE_SECONDS = 30
+
+#: Requests handled at once, each on a thread of its own. A connection beyond
+#: them is answered 503 at once and closed, rather than given a thread: no
+#: number of open connections can take more threads than this. Far above the
+#: requests a garage's exits, rate setup and billing send at one moment.
+MAX_HANDLER_THREADS = 64
+
+
+class _ReadWithinTheDeadline(io.RawIOBase):
+    """A connection's reads, each allowed only what is left of the request's time.
+
+    The handler's own per-read timeout still applies to each read; this adds the
+    whole request's deadline on top of it. A read with no time left raises
+    `TimeoutError`, which `BaseHTTPRequestHandler.handle_one_request` already
+    answers by closing the connection.
+    """
+
+    def __init__(self, handler: Handler) -> None:
+        self._handler = handler
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, buffer) -> int:
+        handler = self._handler
+        left = handler.request_deadline - time.monotonic()
+        if left <= 0:
+            raise TimeoutError("the request was not sent within its deadline")
+        per_read = handler.timeout
+        connection = handler.connection
+        connection.settimeout(left if per_read is None else min(per_read, left))
+        try:
+            return connection.recv_into(buffer)
+        finally:
+            # The answer is written under the per-read timeout alone.
+            connection.settimeout(per_read)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -52,6 +103,19 @@ class Handler(BaseHTTPRequestHandler):
     #: `StreamRequestHandler.setup` sets this on the connection's socket. A read
     #: that times out ends the request and closes the connection.
     timeout = SOCKET_TIMEOUT_SECONDS
+
+    def setup(self) -> None:
+        super().setup()
+        # Every read of this connection goes through the request's deadline.
+        made = self.rfile
+        self.rfile = io.BufferedReader(_ReadWithinTheDeadline(self))
+        made.close()
+
+    def handle_one_request(self) -> None:
+        # From the first byte of the request line: the whole request, not each
+        # read, is what the caller is allowed.
+        self.request_deadline = time.monotonic() + REQUEST_DEADLINE_SECONDS
+        super().handle_one_request()
 
     def _send(self, status: int, body: dict) -> None:
         # contract.encode is THE encoder. This used to call json.dumps itself,
@@ -128,8 +192,59 @@ class Handler(BaseHTTPRequestHandler):
         """Quiet by default. A pricing request carries a garage's rate card."""
 
 
+class _Server(ThreadingHTTPServer):
+    """A thread per connection, up to `MAX_HANDLER_THREADS` at once.
+
+    Past that, the connection is answered 503 from the accepting thread and
+    closed, so a caller is told to come back rather than given a thread.
+    """
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self._handlers = threading.BoundedSemaphore(MAX_HANDLER_THREADS)
+
+    def process_request(self, request, client_address) -> None:
+        if not self._handlers.acquire(blocking=False):
+            _answer_busy(request)
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            # No thread was started, so nothing else will give the place back.
+            self._handlers.release()
+            raise
+
+    def process_request_thread(self, request, client_address) -> None:
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._handlers.release()
+
+
+def _answer_busy(request: socket.socket) -> None:
+    """A 503 written without a thread of its own, through the one encoder.
+
+    A busy answer, not a refusal: nothing was read and nothing was priced, and
+    the same request may be sent again. Best effort, and bounded: a connection
+    that cannot take a few hundred bytes at once is simply closed.
+    """
+    payload = encode({"error": "the rate engine is busy; try again"})
+    head = (
+        "HTTP/1.0 503 Service Unavailable\r\n"
+        "Content-Type: application/json\r\n"
+        f"Content-Length: {len(payload)}\r\n"
+        "Connection: close\r\n\r\n"
+    ).encode()
+    try:
+        request.settimeout(1.0)
+        request.sendall(head + payload)
+    except OSError:
+        pass
+
+
 def make_server(host: str = "127.0.0.1", port: int = 8080) -> ThreadingHTTPServer:
-    return ThreadingHTTPServer((host, port), Handler)
+    return _Server((host, port), Handler)
 
 
 def serve(host: str = "127.0.0.1", port: int = 8080) -> None:  # pragma: no cover - a loop

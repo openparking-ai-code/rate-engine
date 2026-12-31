@@ -90,6 +90,12 @@ Or over HTTP — `POST /v1/quote`, `POST /v1/validate-plan`, `POST /v1/validate-
 python -c "from rate_engine.service import serve; serve()"
 ```
 
+The door gives a whole request 30 seconds to arrive, however slowly its bytes
+come, and handles 64 requests at once; a connection beyond them is answered 503
+straight away -- busy, not refused, so the same request may be sent again. The
+numbers are stated once, in docs/CONTRACT.md, "What the HTTP door allows one
+request".
+
 There is no simulation mode: the function an operator types entry and exit into
 **is** the production pricing path, reached through one code path and one
 encoder. Exactly what is byte-identical between the two doors, and where the
@@ -159,6 +165,19 @@ drifts.
   costs nothing however long it is. A car in that long needs an operator, not a
   number. `validate-plan` answers the limit as `max_stay_minutes`, so a rate
   setup can show it.
+- **How large a plan may be.** A plan names at most 100 space classes and holds
+  at most 1,000 rules, 100 of them fill rules; a window lists at most 1,000
+  dates. Each is far above any garage's plan, and a plan over one is refused
+  whole, naming the field, rather than read in part. `validate-plan` probes one
+  date of each kind (alike in weekday, in the windows naming it and in what the
+  clock does), one space class of each kind (covered by the same rules) and one
+  occupancy figure of each kind (reaching the same fill rules), and finds what
+  probing every one would. Before it probes anything it works out how
+  long the check takes, from what each part of a probe was measured to cost, and
+  refuses a plan whose check would take more than `MAX_CHECK_WORK` with the words
+  a rate screen already shows; a real event garage's plan is checked in a few
+  seconds. The probes are made one at a time. See docs/CONTRACT.md, "How large a
+  plan may be".
 - **A grace period, if the plan declares one.** A stay at or under the stated
   minutes is free, and free means free: no surcharge, no cap, no adjustment. One
   minute over and it prices from entry on the ordinary rate. There is no default

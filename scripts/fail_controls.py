@@ -233,11 +233,13 @@ CONTROLS: dict[str, tuple[str, str, str, str, str]] = {
     # tidies it. The F12b plant is the whole defect in three lines -- a decision
     # suppressing a blocking finding -- and it is the reason the two are separate
     # ids: a single control could only ever plant one of them.
+    # Re-anchored in F81 (the split is handed the findings already held, so the
+    # plan is probed once); the defect is unchanged.
     "F12": (
         "tests/test_f12_a_decision_is_not_a_price.py",
         "contract.py",
-        "    outstanding_codes = {f.code for f in undecided(plan)}",
-        "    outstanding_codes = {f.code for f in validate_plan(plan)}  # PLANTED",
+        "    outstanding_codes = {f.code for f in undecided(plan, findings)}",
+        "    outstanding_codes = {f.code for f in findings}  # PLANTED",
         "the split collapses -- every finding reports as outstanding whatever the "
         "owner recorded, so decisions[] is write-only again and `undecided()` is "
         "back to being called by nothing",
@@ -847,11 +849,13 @@ CONTROLS: dict[str, tuple[str, str, str, str, str]] = {
         "at a rate that takes effect in July, and an instant before every set is "
         "taxed instead of refused",
     ),
+    # Re-anchored in F82 (a shared instant is found in one pass, by the instant);
+    # the defect is unchanged.
     "F43/same-instant": (
         "tests/test_f43_the_tax_set_in_force_is_chosen_by_the_instant.py",
         "tax.py",
-        "            if first.effective_from == second.effective_from:",
-        "            if False:  # PLANTED: two sets at one instant load",
+        "        if second is not None:",
+        "        if False:  # PLANTED: two sets at one instant load",
         "two sets taking effect at the same instant both load, so which one is in "
         "force is decided by their order in the list",
     ),
@@ -1078,8 +1082,11 @@ CONTROLS: dict[str, tuple[str, str, str, str, str]] = {
     "F49": (
         "tests/test_f49_a_finding_names_the_stay_that_found_it.py",
         "validator.py",
-        "replace(finding, probe=found_by))",
-        "finding)  # PLANTED: the stay that found it is dropped",
+        # Re-anchored when the probes came to be walked in groups and each kept
+        # finding written with its place. The PLANTED DEFECT IS UNCHANGED: the
+        # finding is kept without the stay that found it.
+        "            seen[key] = replace(finding, probe=found_by)\n",
+        "            seen[key] = finding  # PLANTED: the stay that found it is dropped\n",
         "a finding reaches the owner with no stay, so the sentence cannot say "
         "which car it was about",
     ),
@@ -1914,6 +1921,303 @@ CONTROLS: dict[str, tuple[str, str, str, str, str]] = {
         "    timeout = None  # PLANTED: no socket timeout",
         "a connection has no socket timeout, so a caller that stops part-way through "
         "a body holds its thread for as long as it keeps the connection open",
+    ),
+    # A whole request has a deadline, and the door a bounded number of threads
+    # (F83): the deadline removed, and separately the limit on threads.
+    "F83": (
+        "tests/test_f83_a_request_has_a_deadline_and_the_door_a_bounded_number_of_threads.py",
+        "service.py",
+        "        self.request_deadline = time.monotonic() + REQUEST_DEADLINE_SECONDS",
+        '        self.request_deadline = float("inf")  # PLANTED: no deadline for a request',
+        "only each read is timed, so a caller sending a byte now and then holds its "
+        "thread for as long as it keeps going",
+    ),
+    "F83/threads": (
+        "tests/test_f83_a_request_has_a_deadline_and_the_door_a_bounded_number_of_threads.py",
+        "service.py",
+        "        if not self._handlers.acquire(blocking=False):",
+        "        if False:  # PLANTED: every connection is given a thread",
+        "every connection is given a thread of its own, however many are open",
+    ),
+    # A garage's tax sets are bounded and checked for a shared instant in one pass
+    # (F82): each limit removed, and the comparison of every pair put back.
+    "F82": (
+        "tests/test_f82_a_garages_tax_sets_are_bounded_and_read_in_one_pass.py",
+        "tax.py",
+        "    first_at: dict[datetime, TaxSet] = {}\n",
+        "    for i, first in enumerate(sets):  # PLANTED: every pair compared again\n"
+        "        for second in sets[i + 1:]:\n"
+        "            first.effective_from == second.effective_from\n"
+        "    first_at: dict[datetime, TaxSet] = {}\n",
+        "every set is compared with every later one, so a statement's load takes the "
+        "square of its sets",
+    ),
+    "F82/sets": (
+        "tests/test_f82_a_garages_tax_sets_are_bounded_and_read_in_one_pass.py",
+        "tax.py",
+        "    if len(document) > MAX_TAX_SETS:",
+        "    if False:  # PLANTED: any number of tax sets loads",
+        "a statement holding any number of tax sets loads",
+    ),
+    "F82/rules": (
+        "tests/test_f82_a_garages_tax_sets_are_bounded_and_read_in_one_pass.py",
+        "tax.py",
+        "    if len(raw_rules) > MAX_TAX_RULES_PER_SET:",
+        "    if False:  # PLANTED: a tax set holds any number of rules",
+        "a tax set holding any number of rules loads",
+    ),
+    # A plan is bounded when it loads, and its check is measured before it starts
+    # (F81). One arm per limit, one for the budget, one for counting the rules into
+    # it, one for the probes built as a list, one for the second probing of the
+    # plan in one request, and one for the dates checked as a list. Then one for
+    # each part of what a probe costs: the stay qualified twice, the reasons
+    # written out to decide whether a window qualifies, a rule's classes looked
+    # for along the list, and a finding built again for every probe that finds it.
+    "F81": (
+        "tests/test_f81_a_plan_and_its_check_are_bounded.py",
+        "validator.py",
+        "    refuse_an_oversized_check(plan)\n    seen:",
+        "    seen:",
+        "no plan is refused for the size of its check, so one far past any "
+        "garage's plan is probed stay by stay, however long that takes",
+    ),
+    "F81/rules-not-counted": (
+        "tests/test_f81_a_plan_and_its_check_are_bounded.py",
+        "validator.py",
+        "    return probe_count(plan, per_rule) * rules",
+        "    return probe_count(plan, per_rule)  # PLANTED: the rules are not counted",
+        "the check is measured in probe stays alone, though every probe asks every "
+        "rule, so a plan of many rules passes a budget its check is far over",
+    ),
+    "F81/built-as-a-list": (
+        "tests/test_f81_a_plan_and_its_check_are_bounded.py",
+        "validator.py",
+        "    for place, stay in _probe_groups(plan):",
+        "    for place, stay in list(_probe_groups(plan)):  # PLANTED: every probe built first",
+        "every probe stay is built and held before the first is checked, so the "
+        "memory of a check grows with its size",
+    ),
+    "F81/probed-twice": (
+        "tests/test_f81_a_plan_and_its_check_are_bounded.py",
+        "contract.py",
+        "    outstanding_codes = {f.code for f in undecided(plan, findings)}",
+        "    outstanding_codes = {f.code for f in undecided(plan)}  # PLANTED",
+        "one request probes the plan twice, once for the findings and again for "
+        "which of them the owner has settled",
+    ),
+    "F81/space-classes": (
+        "tests/test_f81_a_plan_and_its_check_are_bounded.py",
+        "plan.py",
+        "    if len(space_classes) > MAX_SPACE_CLASSES:",
+        "    if False:  # PLANTED: any number of space classes loads",
+        "a plan naming any number of space classes loads, and every one is probed",
+    ),
+    "F81/rules": (
+        "tests/test_f81_a_plan_and_its_check_are_bounded.py",
+        "plan.py",
+        "    if len(raw_rules) > MAX_RULES:",
+        "    if False:  # PLANTED: any number of rules loads",
+        "a plan holding any number of rules loads, and every probe asks every rule",
+    ),
+    "F81/fill-rules": (
+        "tests/test_f81_a_plan_and_its_check_are_bounded.py",
+        "plan.py",
+        "    if fills > MAX_FILL_RULES:",
+        "    if False:  # PLANTED: any number of fill rules loads",
+        "a plan holding any number of fill rules loads, and each threshold is two "
+        "more figures every probe is tried at",
+    ),
+    "F81/dates": (
+        "tests/test_f81_a_plan_and_its_check_are_bounded.py",
+        "rules/time_window.py",
+        "    if len(raw_dates) > MAX_DATES_PER_RULE:",
+        "    if False:  # PLANTED: a window lists any number of dates",
+        "a window lists any number of dates, and every date is a day the whole plan "
+        "is probed on",
+    ),
+    "F81/dates-listed": (
+        "tests/test_f81_a_plan_and_its_check_are_bounded.py",
+        "rules/time_window.py",
+        '        return {"kind": kind, "dates": frozenset(stated), "stated": stated}',
+        '        return {"kind": kind, "dates": stated, "stated": stated}  # PLANTED',
+        "a stay's date is looked for along the whole list of a window's dates, "
+        "every time the window is asked",
+    ),
+    "F81/qualified-twice": (
+        "tests/test_f81_a_plan_and_its_check_are_bounded.py",
+        "validator.py",
+        "        qualified = _Qualified(plan, stay, memo)\n",
+        "        qualified = None  # PLANTED: the gaps and the conflicts each qualify the stay\n",
+        "each probe asks every rule twice whether it qualifies, once for the gaps and "
+        "again for the conflicts",
+    ),
+    "F81/reasons-written-to-qualify": (
+        "tests/test_f81_a_plan_and_its_check_are_bounded.py",
+        "rules/time_window.py",
+        # Re-anchored when `validate-plan` came to ask a window's own conditions
+        # through `holds` (one answer for every class and figure of an entry and
+        # exit). The PLANTED DEFECT IS UNCHANGED: the conditions are asked by writing
+        # out the reasons.
+        "    return not _failures(rule, stay, plan, words=False)\n",
+        "    return not _failures(rule, stay, plan)  # PLANTED\n",
+        "whether a window qualifies is decided by writing out why it does not, so a "
+        "window stating a thousand dates names all of them on every probe it fails",
+    ),
+    "F81/classes-listed": (
+        "tests/test_f81_a_plan_and_its_check_are_bounded.py",
+        "rules/__init__.py",
+        "        return space_class in self._covered",
+        "        return space_class in self.space_classes  # PLANTED: looked for along the list",
+        "a stay's class is looked for along every class a rule lists, so a rule "
+        "listing one class many times costs that many comparisons on every probe",
+    ),
+    "F81/finding-built-per-probe": (
+        "tests/test_f81_a_plan_and_its_check_are_bounded.py",
+        "validator.py",
+        "        new = find_gaps(plan, stay, qualified, found) + find_conflicts(\n"
+        "            plan, stay, qualified, found\n"
+        "        )",
+        "        new = find_gaps(plan, stay, qualified) + find_conflicts(\n"
+        "            plan, stay, qualified\n"
+        "        )  # PLANTED",
+        "a finding and its sentence are built again for every probe that finds it, "
+        "though only the first is kept",
+    ),
+    # One date and one space class of each kind, and a budget that is work: each
+    # part taken out. A plan probed on every date or in every class again; a date's
+    # kind without its weekday, without the windows naming it, or without its clock;
+    # every class one kind; the shared answers kept without the stay's length, or
+    # for windows too; the work counted without what a window costs off its day,
+    # or as a plain count; a refusal in other words; and no budget at all.
+    "F81/every-date-probed": (
+        "tests/test_f81_a_real_event_garage_plan_is_checked_in_time.py",
+        "validator.py",
+        "    return sorted(kept.values())\n",
+        "    return dates  # PLANTED: every date probed, one by one\n",
+        "a garage's hundred event dates are probed one by one, and its plan is "
+        "refused or takes longer than a save waits",
+    ),
+    "F81/every-class-probed": (
+        "tests/test_f81_a_real_event_garage_plan_is_checked_in_time.py",
+        "validator.py",
+        "    return [space_class for space_class in plan.space_classes if space_class in first]",
+        "    return list(plan.space_classes)  # PLANTED: every class probed",
+        "every space class is probed, though classes covered by the same rules "
+        "answer alike",
+    ),
+    "F81/date-kind-weekday": (
+        "tests/test_f81_a_real_event_garage_plan_is_checked_in_time.py",
+        "validator.py",
+        "            day.weekday(),\n",
+        "            0,  # PLANTED: the weekday left out of a date's kind\n",
+        "dates of different weekdays are taken for one kind, and a finding that "
+        "happens only on a Saturday is never found",
+    ),
+    "F81/date-kind-names": (
+        "tests/test_f81_a_real_event_garage_plan_is_checked_in_time.py",
+        "validator.py",
+        "            tuple(rule_id for rule_id, stated in named if day in stated),\n",
+        "            (),  # PLANTED: the windows naming a date left out of its kind\n",
+        "a named date is taken for the same weekday unnamed, and a finding that "
+        "happens only on the named dates is never found",
+    ),
+    "F81/date-kind-clock": (
+        "tests/test_f81_a_real_event_garage_plan_is_checked_in_time.py",
+        "validator.py",
+        "                _clock_of_day(plan, day + timedelta(days=k), midnights) "
+        "for k in range(reach + 1)\n",
+        "                None for k in range(0)  # PLANTED: the clock left out of a date's kind\n",
+        "the day before the clocks change is taken for any other day of its weekday",
+    ),
+    "F81/class-kind": (
+        "tests/test_f81_a_real_event_garage_plan_is_checked_in_time.py",
+        "validator.py",
+        "        kept.setdefault(tuple(rule.covers(space_class) for rule in plan.rules), "
+        "space_class)",
+        "        kept.setdefault((), space_class)  # PLANTED: every class one kind",
+        "every space class is taken for the first, whatever rules cover it",
+    ),
+    "F81/memo-without-length": (
+        "tests/test_f81_a_real_event_garage_plan_is_checked_in_time.py",
+        "engine.py",
+        "            else (stay.space_class, stay.duration_minutes, stay.occupancy_at_entry_bp)",
+        "            else (stay.space_class, stay.occupancy_at_entry_bp)  # PLANTED",
+        "a rule's answer is kept without the stay's length, so a rate that stops at "
+        "two hours is taken to price a ten-hour stay",
+    ),
+    "F81/memo-for-windows": (
+        "tests/test_f81_a_real_event_garage_plan_is_checked_in_time.py",
+        "engine.py",
+        '    {"increment", "grace", "daily_max", "weekly_max", "space_surcharge", "fill_level"}',
+        '    {"increment", "grace", "daily_max", "weekly_max", "space_surcharge", "fill_level",'
+        ' "time_window"}  # PLANTED',
+        "a window's answer is kept for every date and entry time, though it turns on "
+        "both",
+    ),
+    "F81/work-off-day": (
+        "tests/test_f81_a_real_event_garage_plan_is_checked_in_time.py",
+        "validator.py",
+        "            WINDOW_WORK * on_day + WINDOW_OFF_DAY_WORK * (len(windows) - on_day)",
+        "            WINDOW_WORK * len(windows)  # PLANTED: every window read to the end",
+        "the work is counted as if every window were read to the end on every date, "
+        "so it is not what the probes cost",
+    ),
+    "F81/work-as-a-count": (
+        "tests/test_f81_a_plan_and_its_check_are_bounded.py",
+        "validator.py",
+        "    if check_work(plan, stop_above=MAX_CHECK_WORK) <= MAX_CHECK_WORK:",
+        "    if probe_checks(plan, stop_above=MAX_CHECK_WORK) <= MAX_CHECK_WORK:  # PLANTED",
+        "the budget is held against a count of probes times rules, which does not "
+        "follow how long a check takes",
+    ),
+    "F81/refused-in-other-words": (
+        "tests/test_f81_a_real_event_garage_plan_is_checked_in_time.py",
+        "validator.py",
+        'TOO_LARGE_TO_CHECK = "These rates could not be read. Check what you entered and try '
+        'again."',
+        'TOO_LARGE_TO_CHECK = "the check would ask too many probe stays"  # PLANTED',
+        "a plan too large to check is refused in words a rate screen does not show",
+    ),
+    # Occupancy figures of each kind, windows asked once for every class and figure
+    # of an entry and exit, and the earliest place kept when the probes are walked
+    # in groups: each taken out.
+    "F81/every-figure-probed": (
+        "tests/test_f81_a_real_event_garage_plan_is_checked_in_time.py",
+        "validator.py",
+        "        figures[space_class] = [figure for figure in marks if figure in first]",
+        "        figures[space_class] = list(marks)  # PLANTED: every figure probed",
+        "every occupancy figure is probed in every class, so one fill rule triples a "
+        "garage's check and three of them sink it",
+    ),
+    "F81/figure-kind": (
+        "tests/test_f81_a_real_event_garage_plan_is_checked_in_time.py",
+        "validator.py",
+        "            kept.setdefault(kind, figure)",
+        "            kept.setdefault((), figure)  # PLANTED: every figure one kind",
+        "every occupancy figure is taken for the lowest, so two fill rules that collide "
+        "only when the garage is busy are never found",
+    ),
+    "F81/held-for-any-stay": (
+        "tests/test_f81_a_real_event_garage_plan_is_checked_in_time.py",
+        "engine.py",
+        "    if last is not None and last[0] == stay.entry_at and last[1] == stay.exit_at:",
+        "    if last is not None:  # PLANTED: a window's answer kept for any entry and exit",
+        "a window's answer for one entry and exit is reused for the next, whatever they are",
+    ),
+    "F81/kept-from-any-class": (
+        "tests/test_f81_a_real_event_garage_plan_is_checked_in_time.py",
+        "validator.py",
+        "            for later in range(cls, kept_in.get(key, classes)):",
+        "            for later in range(classes):  # PLANTED: found once, found for every class",
+        "a finding kept from a later class is never found again by an earlier one, so "
+        "it is not the first probe that found it",
+    ),
+    "F81/no-budget": (
+        "tests/test_f81_a_real_event_garage_plan_is_checked_in_time.py",
+        "validator.py",
+        "    refuse_an_oversized_check(plan)\n    seen:",
+        "    seen:",
+        "a plan far past any garage's is probed stay by stay, however long that takes",
     ),
 }
 

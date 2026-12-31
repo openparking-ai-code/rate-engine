@@ -108,9 +108,9 @@ def test_no_stated_order_is_REFUSED_and_names_BOTH():
 @pytest.mark.guarantee("F35")
 @pytest.mark.parametrize("order", [["pct", "voucher"], ["voucher", "pct"]])
 def test_either_stated_order_charges_the_cheapest_order(order):
-    """The car pays the cheapest order of the specials that apply (the owner's
-    rule "the cheapest price always wins", read by Claude, as the fill rule
-    already is): 20% off then 5.00 off, 20.60, whichever the plan states."""
+    """The car pays the cheapest order of the specials that apply (the rule
+    "the cheapest price always wins", applied as the fill rule already is):
+    20% off then 5.00 off, 20.60, whichever the plan states."""
     status, body = _quote(_plan(adjust_order=order))
     assert status == 200, body
     assert body["fee_minor"] == PERCENT_THEN_FIXED
@@ -264,6 +264,10 @@ def test_beyond_five_the_listing_order_never_moves_the_price_and_never_beats_it(
     assert charged < max(own_orders), "the fixture must have orders that cost more"
 
 
+#: The times below are the quote's own processor seconds, not the clock: on a
+#: shared machine the clock also counts every other program's turn, while the
+#: work a quote does stays the same. A quote that does more work than it should
+#: still takes longer.
 @pytest.mark.guarantee("F35")
 def test_five_applying_beside_a_hundred_that_do_not_with_the_fill_rule_stays_cheap():
     """A garage's saved rates never slow an exit: five specials that apply, a
@@ -286,9 +290,9 @@ def test_five_applying_beside_a_hundred_that_do_not_with_the_fill_rule_stays_che
 
     with pytest.MonkeyPatch.context() as patch:
         patch.setitem(RULE_APPLIERS, "time_window", counting)
-        started = time.perf_counter()
+        started = time.process_time()
         quote([plan], stay)
-        took = time.perf_counter() - started
+        took = time.process_time() - started
     passes = 2  # one way, priced, then again with the losers' lines
     assert max(asked[f"idle-{i:03d}"] for i in range(100)) <= passes, asked.most_common(3)
     assert took < 2.0, f"{took:.2f} s"
@@ -322,9 +326,9 @@ def test_many_applying_flats_beside_five_specials_and_the_fill_rule_stay_well_wi
     stay = make_stay(parse_instant("2026-03-03T09:00:00-05:00", "entry"),
                      parse_instant("2026-03-03T19:00:00-05:00", "exit"), "standard",
                      occupancy_at_entry_bp=9000)
-    started = time.perf_counter()
+    started = time.process_time()
     result = quote([plan], stay)
-    took = time.perf_counter() - started
+    took = time.process_time() - started
     assert took < 5.0, f"{took:.2f} s"
     assert sum(line.delta_minor for line in result.breakdown.lines) == result.fee_minor
 

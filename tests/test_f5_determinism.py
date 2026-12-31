@@ -29,6 +29,7 @@ from rate_engine.contract import run_quote
 from rate_engine.engine import quote
 from rate_engine.findings import Refused
 from rate_engine.plan import load_plan
+from rate_engine.wallclock import local_minute
 
 
 def _answer(s):
@@ -59,6 +60,12 @@ def test_the_server_timezone_does_not_move_the_answer():
         for zone in ("UTC", "Europe/Berlin", "Pacific/Kiritimati", "America/Los_Angeles"):
             os.environ["TZ"] = zone
             time.tzset()
+            # Each zone stands for ANOTHER MACHINE, and another machine starts with
+            # no local readings kept. `local_minute` keeps its last answers
+            # (wallclock.py), so without this a reading taken under the first zone
+            # would come back under every other one, and an engine that read the
+            # server's zone would pass here.
+            local_minute.cache_clear()
             assert _answer(CORPUS["worked_example"]) == baseline, (
                 f"the fee or the breakdown moved when the SERVER was in {zone}; the "
                 "plan's own timezone is the only one that may matter"
@@ -69,6 +76,7 @@ def test_the_server_timezone_does_not_move_the_answer():
         else:
             os.environ["TZ"] = original
         time.tzset()
+        local_minute.cache_clear()
 
 
 @pytest.mark.guarantee("F5")

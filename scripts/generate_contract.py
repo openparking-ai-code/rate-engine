@@ -36,10 +36,23 @@ from rate_engine.findings import (  # noqa: E402
     GAP_CODES,
     INVALID_CODES,
 )
-from rate_engine.plan import RESOLUTION_MODES  # noqa: E402
+from rate_engine.plan import (  # noqa: E402
+    MAX_FILL_RULES,
+    MAX_RULES,
+    MAX_SPACE_CLASSES,
+    RESOLUTION_MODES,
+)
 from rate_engine.rules import RULE_TYPES  # noqa: E402
-from rate_engine.rules.time_window import DAY_SPAN_LIMITS  # noqa: E402
+from rate_engine.rules.time_window import DAY_SPAN_LIMITS, MAX_DATES_PER_RULE  # noqa: E402
+from rate_engine.service import (  # noqa: E402
+    MAX_BODY_BYTES,
+    MAX_HANDLER_THREADS,
+    REQUEST_DEADLINE_SECONDS,
+    SOCKET_TIMEOUT_SECONDS,
+)
 from rate_engine.stages import STAGES  # noqa: E402
+from rate_engine.tax import MAX_TAX_RULES_PER_SET, MAX_TAX_SETS  # noqa: E402
+from rate_engine.validator import MAX_CHECK_WORK, WORK_UNIT_MICROSECONDS  # noqa: E402
 from rate_engine.wallclock import DAYS_OF_WEEK  # noqa: E402
 
 CONTRACT = ROOT / "docs" / "CONTRACT.md"
@@ -335,6 +348,40 @@ def gen_max_stay() -> str:
         "max_stay",
         f"`MAX_STAY_DAYS` **{MAX_STAY_DAYS}**: the longest stay priced is {MAX_STAY_DAYS} "
         f"days of 24 hours from entry to exit, `max_stay_minutes` **{max_stay_minutes()}**.",
+    )
+
+
+def gen_plan_limits() -> str:
+    """How large a plan may be, read from the constants that state it."""
+    return block(
+        "plan_limits",
+        f"`MAX_SPACE_CLASSES` **{MAX_SPACE_CLASSES}** space classes, `MAX_RULES` "
+        f"**{MAX_RULES}** rules and `MAX_FILL_RULES` **{MAX_FILL_RULES}** fill rules in "
+        f"one plan; `MAX_DATES_PER_RULE` **{MAX_DATES_PER_RULE}** dates in one window's "
+        f"`applies_on`; `MAX_CHECK_WORK` **{MAX_CHECK_WORK}** work units of about "
+        f"{WORK_UNIT_MICROSECONDS} microseconds each in one plan's check, worked out "
+        "before a probe is built (`check_work`).",
+    )
+
+
+def gen_tax_limits() -> str:
+    """How many tax sets a statement may hold, read from the constants that state it."""
+    return block(
+        "tax_limits",
+        f"`MAX_TAX_SETS` **{MAX_TAX_SETS}** tax sets in one statement; "
+        f"`MAX_TAX_RULES_PER_SET` **{MAX_TAX_RULES_PER_SET}** rules in one set.",
+    )
+
+
+def gen_http_limits() -> str:
+    """What the HTTP door allows one request, read from the constants that state it."""
+    return block(
+        "http_limits",
+        f"`MAX_BODY_BYTES` **{MAX_BODY_BYTES}** bytes in a request body; "
+        f"`SOCKET_TIMEOUT_SECONDS` **{SOCKET_TIMEOUT_SECONDS}** seconds for any one read "
+        f"or write; `REQUEST_DEADLINE_SECONDS` **{REQUEST_DEADLINE_SECONDS}** seconds to "
+        f"send a whole request; `MAX_HANDLER_THREADS` **{MAX_HANDLER_THREADS}** requests "
+        "handled at once.",
     )
 
 
@@ -763,6 +810,34 @@ the same for every plan: `validate-plan` never reports it as a gap in one, and
 answers it as `max_stay_minutes` beside the findings so a rate setup can show
 the owner which stays will need an operator.
 
+## How large a plan may be
+
+{plan_limits}
+
+Each limit is far above any garage's plan, and each exists because the work a
+plan causes grows with it. A plan over one is refused when it loads, on every
+door -- a 400 with `invalid` and a sentence naming the field -- and is never read
+in part: the part left out would be a price nobody stated. Before it builds a
+single probe, `validate-plan` works out the size of the plan's check -- the probe
+stays it would try, times the plan's rules, since every probe asks every rule --
+and a plan whose check is over the budget is refused the same way, by name, with
+nothing probed. The probes are then made one at a time, and one request probes
+the plan once. A probe costs what the count counts: each rule is asked once
+whether it qualifies, with no sentence written to decide it, and a finding's
+sentence is written once, for the first probe that found it (F81).
+
+## What the HTTP door allows one request
+
+{http_limits}
+
+A body larger than the first is answered 413 without being read, and a negative
+`Content-Length` is a 400 (F58). Each read and write waits at most the second,
+which closes a caller that stops sending; the whole request -- request line,
+headers and body -- must arrive within the third, however steadily its bytes
+come, and the connection is closed once it has passed (F83). A connection beyond
+the fourth is answered 503 at once, with a JSON `error`, and closed: busy, not
+refused -- nothing was read or priced, and the same request may be sent again.
+
 ## The pipeline
 
 {stages}
@@ -1090,6 +1165,16 @@ set's `effective_from` as read and its `rule_count`, or 400 with `invalid` and t
 loader's own sentence naming the field. A caller that stores a garage's taxes
 stores what this door accepted, and nothing else judges them (F46).
 
+**How many sets, and how many taxes in one.**
+
+{tax_limits}
+
+Bounded inside `load_tax_sets`, so every caller of the loader is bounded alike.
+Each is far above any garage's statement, and one over is refused whole -- a 400
+with `invalid` and the sentence naming the field -- never read in part. Two sets
+taking effect at the same instant are found in one pass over the sets, and the
+refusal names the same two it always did (F82).
+
 `POST /v1/tax` and `rate-engine tax` take the same `tax_sets` and the three
 arguments `tax_lines` takes: `subtotal_minor`, `currency` and `at`. They answer
 200 with `lines`, written exactly as a quote's breakdown lines are, and
@@ -1144,6 +1229,9 @@ def render() -> str:
         window_limits=gen_window_limits(),
         resolution_inline=gen_resolution(),
         max_stay=gen_max_stay(),
+        plan_limits=gen_plan_limits(),
+        tax_limits=gen_tax_limits(),
+        http_limits=gen_http_limits(),
         findings=gen_findings(),
         example=gen_example(),
         guarantees=gen_guarantees(),

@@ -23,7 +23,6 @@ const EMAIL = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g;
 const ALLOWED_EMAIL = [
   /@users\.noreply\.github\.com$/i,
   /^noreply@github\.com$/i,
-  /^noreply@anthropic\.com$/i,
   /@example\.(com|org|net)$/i,
   /^[^@]+@example$/i,
 ];

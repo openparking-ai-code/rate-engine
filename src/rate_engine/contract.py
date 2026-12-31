@@ -224,9 +224,12 @@ def validate_response(plan) -> dict[str, Any]:
     `engine.MAX_STAY_DAYS` at every call (F62). It rides on the answer a rate
     setup already asks for, so the setup can show the owner that a longer stay
     is refused, GAP_STAY_LONGER_THAN_MAX_STAY, and needs an operator.
+
+    **The plan is probed once.** `undecided` is handed the findings this already
+    holds, rather than probing the plan a second time for the split.
     """
     findings = validate_plan(plan)
-    outstanding_codes = {f.code for f in undecided(plan)}
+    outstanding_codes = {f.code for f in undecided(plan, findings)}
     serialized = [
         {**f.to_json(), "decided": f.code not in outstanding_codes} for f in findings
     ]
@@ -302,11 +305,23 @@ def run_quote(document: object) -> tuple[int, dict[str, Any]]:
 
 
 def run_validate(document: object) -> tuple[int, dict[str, Any]]:
+    """The whole of `/v1/validate-plan` and of `rate-engine validate-plan`.
+
+    **The 400 covers the check's size, not only the parse.** A plan that loads
+    may still be one whose check would take more than
+    `validator.MAX_CHECK_WORK`; `validate_plan` refuses it before any probe is
+    built, as an `InvalidPlan`, and it is answered exactly as a plan that cannot
+    be read is. Only `InvalidPlan` is caught there, for `run_quote`'s reason: past
+    the parse nothing else refuses by raising, so anything else is a bug.
+    """
     try:
         plan = parse_validate_request(document)
     except (InvalidPlan, NotMinorUnits, ValueError) as exc:
         return 400, invalid_response(exc)
-    return 200, validate_response(plan)
+    try:
+        return 200, validate_response(plan)
+    except InvalidPlan as exc:
+        return 400, invalid_response(exc)
 
 
 def run_validate_tax_sets(document: object) -> tuple[int, dict[str, Any]]:

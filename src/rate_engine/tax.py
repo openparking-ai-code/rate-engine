@@ -66,6 +66,16 @@ TAX_SET_KEYS: frozenset[str] = frozenset({"effective_from", "rules"})
 #: Every field a tax rule carries. All required, and there is no `base`.
 TAX_RULE_KEYS: frozenset[str] = frozenset({"id", "label", "percent_bp", "rounding", "sequence"})
 
+#: How many tax sets one statement may hold, and how many rules one set may
+#: hold. Bounded here, inside `load_tax_sets`, so every caller of the loader --
+#: the HTTP doors, the CLI and a service reading a stored statement alike -- is
+#: bounded the same way. Far above any garage's: a garage states a new set each
+#: time a tax changes, a handful a decade, and a set holds its few taxes and fees. A
+#: statement over either is refused whole, never read in part: a set or a tax left
+#: out would be a charge nobody stated.
+MAX_TAX_SETS = 1_000
+MAX_TAX_RULES_PER_SET = 100
+
 APPLIED = "tax.applied"
 
 
@@ -134,6 +144,12 @@ def _set(raw: object, where: str) -> TaxSet:
             f"{where}.rules must be a list. An EMPTY list is how a garage states that "
             "it charges no tax from this set's effective_from."
         )
+    if len(raw_rules) > MAX_TAX_RULES_PER_SET:
+        raise InvalidPlan(
+            f"{where}.rules holds {len(raw_rules)} rules; a tax set holds at most "
+            f"{MAX_TAX_RULES_PER_SET}. Refused whole rather than read in part: a tax "
+            "left out would be a charge nobody stated."
+        )
     rules = tuple(_rule(r, f"{where}.rules[{i}]") for i, r in enumerate(raw_rules))
 
     by_id: dict[str, TaxRule] = {}
@@ -160,7 +176,8 @@ def load_tax_sets(document: object, where: str = "tax_sets") -> tuple[TaxSet, ..
     anywhere (the same plan-wide walk a plan gets); a missing field; an unknown
     one -- `base` included, because there is only one base and it is not
     stated; a rounding outside `TAX_ROUNDINGS`; two rules in one set sharing an
-    id or a `sequence`; and two sets taking effect at the same instant.
+    id or a `sequence`; two sets taking effect at the same instant; and more than
+    `MAX_TAX_SETS` sets, or more than `MAX_TAX_RULES_PER_SET` rules in one.
     """
     refuse_non_integer_money(document, where, document_name="tax set")
     if not isinstance(document, list) or not document:
@@ -169,19 +186,37 @@ def load_tax_sets(document: object, where: str = "tax_sets") -> tuple[TaxSet, ..
             "tax states a set with no rules; a garage that has stated nothing has "
             "not said it charges no tax."
         )
+    # Counted before a set is read, so a statement over the limit costs nothing more.
+    if len(document) > MAX_TAX_SETS:
+        raise InvalidPlan(
+            f"{where} holds {len(document)} tax sets; a statement holds at most "
+            f"{MAX_TAX_SETS}. Refused whole rather than read in part: the set in force "
+            "could be one left out."
+        )
     sets = tuple(_set(raw, f"{where}[{i}]") for i, raw in enumerate(document))
 
     # Compared as INSTANTS: `10:00-05:00` and `15:00+00:00` are one moment, and two
     # sets taking effect then are ambiguous whichever way the offsets are written.
-    for i, first in enumerate(sets):
-        for second in sets[i + 1:]:
-            if first.effective_from == second.effective_from:
-                raise InvalidPlan(
-                    f"{first.where} and {second.where} both take effect at "
-                    f"{first.effective_from.isoformat()}. Which one is in force would "
-                    "be decided by their order in the list, and this module does not "
-                    "decide money by list order: refused, both named."
-                )
+    # An aware instant hashes as the moment it is, so one pass over the sets finds
+    # every instant taken twice; comparing every pair took the square of the sets.
+    # The pair named is the one it always was: the earliest set in the list that
+    # shares its instant with a later one, and the first such later one.
+    first_at: dict[datetime, TaxSet] = {}
+    second_at: dict[datetime, TaxSet] = {}
+    for one in sets:
+        if one.effective_from in first_at:
+            second_at.setdefault(one.effective_from, one)
+        else:
+            first_at[one.effective_from] = one
+    for instant, first in first_at.items():
+        second = second_at.get(instant)
+        if second is not None:
+            raise InvalidPlan(
+                f"{first.where} and {second.where} both take effect at "
+                f"{first.effective_from.isoformat()}. Which one is in force would "
+                "be decided by their order in the list, and this module does not "
+                "decide money by list order: refused, both named."
+            )
     return sets
 
 
@@ -282,6 +317,8 @@ def tax_lines(
 
 
 __all__ = [
+    "MAX_TAX_RULES_PER_SET",
+    "MAX_TAX_SETS",
     "TAX_ROUNDINGS",
     "TAX_RULE_KEYS",
     "TAX_SET_KEYS",

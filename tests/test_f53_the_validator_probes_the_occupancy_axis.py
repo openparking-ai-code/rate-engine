@@ -23,7 +23,7 @@ from rate_engine.findings import (
     GAP_NO_OCCUPANCY_AT_ENTRY,
 )
 from rate_engine.plan import load_plan
-from rate_engine.validator import probe_stays, validate_plan
+from rate_engine.validator import _occupancy_marks, probe_stays, validate_plan
 
 BASE = {
     "plan_version": "fill-validate-2026",
@@ -87,13 +87,16 @@ def test_the_same_two_rules_on_DIFFERENT_classes_do_not_collide():
 @pytest.mark.guarantee("F53")
 def test_the_axis_is_each_side_of_every_threshold_and_full():
     document = load_plan(_plan(_fill("busy", 8000), _fill("vip-busy", 6000, ("vip",))))
-    figures = {s.occupancy_at_entry_bp for s in probe_stays(document)}
-    assert figures == {5999, 6000, 7999, 8000, 10000}
+    assert _occupancy_marks(document) == [5999, 6000, 7999, 8000, 10000]
+    # Each class is probed at the lowest figure of each kind on that axis: figures
+    # that reach the same fill rules covering it answer alike.
+    figures = {(s.space_class, s.occupancy_at_entry_bp) for s in probe_stays(document)}
+    assert figures == {("standard", 5999), ("standard", 8000), ("vip", 5999), ("vip", 6000)}
 
 
 @pytest.mark.guarantee("F53")
 def test_a_plan_with_no_fill_rule_is_probed_exactly_as_before():
-    stays = probe_stays(load_plan(_plan()))
+    stays = list(probe_stays(load_plan(_plan())))
     assert stays and {s.occupancy_at_entry_bp for s in stays} == {None}
     # And its findings carry no figure in the probe they name.
     gap = _plan()

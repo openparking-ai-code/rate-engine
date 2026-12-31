@@ -94,6 +94,7 @@ here, in docs/CONTRACT.md, and in the round's receipt instead.
 from __future__ import annotations
 
 from datetime import date, datetime, timedelta
+from functools import partial
 
 from ..breakdown import Line
 from ..money import as_non_negative_minor, format_minor
@@ -111,6 +112,14 @@ from . import (
 
 #: The two ways a plan may state WHEN a window applies.
 APPLIES_ON_KINDS: tuple[str, ...] = ("days_of_week", "dates")
+
+#: The most dates one window's `applies_on` may list. Every date a plan names is
+#: a day `validate-plan` probes the whole plan on, so the list is bounded where it
+#: is read. Far above any garage's own list: a busy venue's year of events is a
+#: few hundred dates, and this is about three years of every single day. A list
+#: over it is refused whole, never read in part -- a date left out would be a
+#: price nobody stated.
+MAX_DATES_PER_RULE = 1_000
 
 #: What a PLAN may state. NO DEFAULT, like every other field in this module.
 DAY_SPANS: tuple[str, ...] = ("same_day", "next_day", "any_span")
@@ -175,6 +184,12 @@ def _days(value: dict, where: str) -> tuple[str, ...]:
 
 
 def _dates(value: dict, where: str) -> tuple[date, ...]:
+    """The stated dates, in the order the plan states them.
+
+    Checked against a stay as a set (`_applies_on_the_entry_date`) and named in
+    this order (`_day_failure`), so the line an attendant reads lists them the
+    way the owner typed them.
+    """
     from ..plan import InvalidPlan
 
     unknown_keys = sorted(set(value) - {"kind", "dates"})
@@ -190,6 +205,13 @@ def _dates(value: dict, where: str) -> tuple[date, ...]:
         or not all(isinstance(d, str) for d in raw_dates)
     ):
         raise InvalidPlan(f"{where}.dates must be a non-empty list of 'YYYY-MM-DD' strings.")
+    # Counted before a date is parsed, so a list over the limit costs nothing more.
+    if len(raw_dates) > MAX_DATES_PER_RULE:
+        raise InvalidPlan(
+            f"{where}.dates lists {len(raw_dates)} dates; a window may list at most "
+            f"{MAX_DATES_PER_RULE}. The list is refused whole rather than read in part: "
+            "a date left out would be a price nobody stated."
+        )
     parsed: list[date] = []
     for item in raw_dates:
         try:
@@ -273,7 +295,11 @@ def _applies_on(raw: dict, where: str) -> dict:
     if kind == "days_of_week":
         return {"kind": kind, "days": _days(value, field)}
     if kind == "dates":
-        return {"kind": kind, "dates": _dates(value, field)}
+        stated = _dates(value, field)
+        # `dates` is what a stay is checked against, one lookup whatever the
+        # length of the list; `stated` keeps the plan's own order for the line
+        # that names them.
+        return {"kind": kind, "dates": frozenset(stated), "stated": stated}
     raise InvalidPlan(
         f"{field}.kind is {kind!r}; expected one of {', '.join(APPLIES_ON_KINDS)}. "
         "A recurring rate states its days; a holiday or an event states its dates. "
@@ -531,7 +557,7 @@ def _applies_on_the_entry_date(applies_on: dict, entry_local) -> bool:
 def _day_failure(applies_on: dict, entry_local) -> str:
     if applies_on["kind"] == "days_of_week":
         return f"{entry_local:%A} is not one of {', '.join(applies_on['days'])}"
-    stated = ", ".join(day.isoformat() for day in applies_on["dates"])
+    stated = ", ".join(day.isoformat() for day in applies_on["stated"])
     return f"{entry_local.date().isoformat()} is not one of {stated}"
 
 
@@ -574,12 +600,30 @@ def _span_failure(day_span: str, limit: int, entry_local, exit_local) -> str:
     )
 
 
-def _exit_failure(rule: Rule, entry_local, exit_local) -> str | None:
+def _any_span_failure(exit_by, exit_local) -> str:
+    return (
+        f"exit {exit_local:%H:%M} is after the "
+        f"{exit_by:%H:%M} limit, and this rule states "
+        "day_span 'any_span', which names no last day"
+    )
+
+
+def _limit_failure(limit_local, exit_local) -> str:
+    return (
+        f"exit {exit_local:%H:%M} on {exit_local:%a %d %b} is after the "
+        f"{limit_local:%H:%M} limit on {limit_local:%a %d %b}"
+    )
+
+
+def _exit_failure(rule: Rule, entry_local, exit_local):
     """The exit side of the test: the day span OR the limit, never both.
 
-    One line comes back, or none. A `same_day` stay that crossed midnight reports
-    the span alone even when it also left after `exit_by` -- the span is the
-    bigger fact and reporting both would read as two problems where there is one.
+    One reason comes back, or None. The reason is the sentence NOT YET WRITTEN: a
+    function that writes it when it is called, which `_failures` does only for a
+    line an applier writes -- never to decide whether the rule qualifies. A
+    `same_day` stay that crossed midnight reports the span alone even when it
+    also left after `exit_by` -- the span is the bigger fact and reporting both
+    would read as two problems where there is one.
 
     Split out of `_failures` so the one-directional sweep in F39 can compare this
     predicate against the pre-fix one exactly, rather than against every
@@ -588,7 +632,9 @@ def _exit_failure(rule: Rule, entry_local, exit_local) -> str | None:
     days_after = (exit_local.date() - entry_local.date()).days
     span_limit = DAY_SPAN_LIMITS[rule.params["day_span"]]
     if span_limit is not None and days_after > span_limit:
-        return _span_failure(rule.params["day_span"], span_limit, entry_local, exit_local)
+        return partial(
+            _span_failure, rule.params["day_span"], span_limit, entry_local, exit_local
+        )
     if span_limit is None:
         # 'any_span' names no last day, so the limit has no date to fall on and
         # the wall-clock reading is the whole exit test. A window whose limit
@@ -596,11 +642,7 @@ def _exit_failure(rule: Rule, entry_local, exit_local) -> str | None:
         # here always has `exit_by` at or after `enter_from` and means what it
         # reads: out by this time, on whatever day the stay ends.
         if exit_local.time() > rule.params["exit_by"]:
-            return (
-                f"exit {exit_local:%H:%M} is after the "
-                f"{rule.params['exit_by']:%H:%M} limit, and this rule states "
-                "day_span 'any_span', which names no last day"
-            )
+            return partial(_any_span_failure, rule.params["exit_by"], exit_local)
         return None
 
     # A BOUNDED span gives the limit a date: `exit_by` on the entry date plus
@@ -613,15 +655,19 @@ def _exit_failure(rule: Rule, entry_local, exit_local) -> str | None:
     # every evening, overnight and weekend-night window in the estate.
     limit_local = _exit_limit(entry_local, rule.params["exit_by"], span_limit)
     if (exit_local.date(), exit_local.time()) > (limit_local.date(), limit_local.time()):
-        return (
-            f"exit {exit_local:%H:%M} on {exit_local:%a %d %b} is after the "
-            f"{limit_local:%H:%M} limit on {limit_local:%a %d %b}"
-        )
+        return partial(_limit_failure, limit_local, exit_local)
     return None
 
 
-def _failures(rule: Rule, stay, plan) -> list[str]:
+def _failures(rule: Rule, stay, plan, *, words: bool = True) -> list:
     """Why this stay fails the rule, in plain English. Empty means it qualifies.
+
+    **`words=False` asks the same conditions and writes nothing**: each failed
+    condition is `True` in place of its sentence. That is how `qualifies` asks,
+    on every quote and on every probe `validate-plan` tries, so whether a window
+    qualifies costs the same however many dates it states -- the sentence naming
+    them is written only for the line an applier writes. One set of conditions
+    either way, so the answer and the line cannot disagree.
 
     NOT every failed condition, and the difference is two `elif`s. The DAY is
     tested on its own and always reports -- it is the first thing an operator is
@@ -643,25 +689,35 @@ def _failures(rule: Rule, stay, plan) -> list[str]:
     # entry limit": a sentence contradicting itself, deciding $18 on a microsecond.
     entry_local = local_minute(stay.entry_at, plan.timezone)
     exit_local = local_minute(stay.exit_at, plan.timezone)
-    failed: list[str] = []
+    failed: list = []
 
     if not _applies_on_the_entry_date(rule.params["applies_on"], entry_local):
-        failed.append(_day_failure(rule.params["applies_on"], entry_local))
+        failed.append(_day_failure(rule.params["applies_on"], entry_local) if words else True)
+        if not words:
+            # Asked only WHETHER it qualifies: one failed condition is the answer,
+            # and the ones after it are not worked out.
+            return failed
 
     if entry_local.time() < rule.params["enter_from"]:
         failed.append(
             f"entry {entry_local:%H:%M} is before the "
             f"{rule.params['enter_from']:%H:%M} entry window opens"
+            if words
+            else True
         )
     elif entry_local.time() > rule.params["enter_by"]:
         failed.append(
             f"entry {entry_local:%H:%M} is after the "
             f"{rule.params['enter_by']:%H:%M} entry limit"
+            if words
+            else True
         )
+    if failed and not words:
+        return failed
 
     exit_side = _exit_failure(rule, entry_local, exit_local)
     if exit_side is not None:
-        failed.append(exit_side)
+        failed.append(exit_side() if words else True)
 
     # A `rate` effect carries its own ceiling, and it is a condition like any
     # other: a stay past it is not priced at the ceiling and not pro-rated -- the
@@ -675,12 +731,26 @@ def _failures(rule: Rule, stay, plan) -> list[str]:
             failed.append(
                 f"the stay is {stay.duration_minutes} minutes and this rate stops at "
                 f"{ceiling}"
+                if words
+                else True
             )
     return failed
 
 
 def qualifies(rule: Rule, stay, plan) -> bool:
-    return rule.covers(stay.space_class) and not _failures(rule, stay, plan)
+    """Whether the window applies: the conditions alone, no sentence written."""
+    return rule.covers(stay.space_class) and not _failures(rule, stay, plan, words=False)
+
+
+def holds(rule: Rule, stay, plan) -> bool:
+    """Whether the window's own conditions hold for the stay -- its day, its entry
+    times, its exit and a rate's ceiling -- with the space class left aside.
+
+    They read the stay's entry and exit and nothing else, so one answer serves every
+    class and occupancy figure a stay with that entry and exit is probed in:
+    `qualifies` is exactly `rule.covers(...) and holds(...)`.
+    """
+    return not _failures(rule, stay, plan, words=False)
 
 
 def _class_failure(rule: Rule, stay) -> str:

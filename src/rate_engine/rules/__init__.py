@@ -68,7 +68,7 @@ by returning a Line.
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from ..stages import STAGES
@@ -92,6 +92,14 @@ class Rule:
     #: engine had only the id to name it by, so a receipt read "'eb-weekday' also
     #: qualified", which is a database key on a document a customer is handed.
     label: str | None = None
+    #: `space_classes` as a set, so `covers` is one lookup however the rule lists
+    #: its classes -- a class listed twice is not refused at load, and every probe
+    #: of `validate-plan` asks every rule. Derived here, never stated, and no part
+    #: of what a rule is equal to.
+    _covered: frozenset[str] = field(init=False, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "_covered", frozenset(self.space_classes))
 
     @property
     def display_name(self) -> str:
@@ -103,7 +111,7 @@ class Rule:
         return self.label or self.id
 
     def covers(self, space_class: str) -> bool:
-        return space_class in self.space_classes
+        return space_class in self._covered
 
 
 # --- traits ----------------------------------------------------------------

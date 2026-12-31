@@ -156,10 +156,14 @@ def test_a_mark_naming_an_unregistered_id_is_rejected(tmp_path):
 # it guarded no matter what its real decorators said -- a check measuring the
 # word instead of the shape, which is the failure this project keeps cataloguing.
 
-#: Modules deliberately contributing no guarantee. EMPTY, and an entry here is a
-#: decision somebody writes down -- the same shape as ALLOW_ENV, for the same
-#: reason. A module that PLANTS may not be listed: see the second rule below.
-UNGUARANTEED_MODULES: frozenset[str] = frozenset()
+#: Modules deliberately contributing no guarantee. An entry here is a decision
+#: somebody writes down -- the same shape as ALLOW_ENV, for the same reason. A
+#: module that PLANTS may not be listed: see the second rule below.
+#:
+#:   test_downtown_rates_work.py  the shipped example plans price the numbers
+#:       the README and the plans state, worked out by hand. It checks the
+#:       examples, not a promise of the contract, so it names no guarantee.
+UNGUARANTEED_MODULES: frozenset[str] = frozenset({"test_downtown_rates_work.py"})
 
 
 def _declared_guarantee_ids(tree: ast.AST) -> set[str]:

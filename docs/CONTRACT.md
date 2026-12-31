@@ -427,6 +427,38 @@ the same for every plan: `validate-plan` never reports it as a gap in one, and
 answers it as `max_stay_minutes` beside the findings so a rate setup can show
 the owner which stays will need an operator.
 
+## How large a plan may be
+
+<!--gen:plan_limits kind=1-->
+`MAX_SPACE_CLASSES` **100** space classes, `MAX_RULES` **1000** rules and `MAX_FILL_RULES` **100** fill rules in one plan; `MAX_DATES_PER_RULE` **1000** dates in one window's `applies_on`; `MAX_CHECK_WORK` **1500000000** work units of about 0.01 microseconds each in one plan's check, worked out before a probe is built (`check_work`).
+<!--/gen:plan_limits-->
+
+Each limit is far above any garage's plan, and each exists because the work a
+plan causes grows with it. A plan over one is refused when it loads, on every
+door -- a 400 with `invalid` and a sentence naming the field -- and is never read
+in part: the part left out would be a price nobody stated. Before it builds a
+single probe, `validate-plan` works out the size of the plan's check -- the probe
+stays it would try, times the plan's rules, since every probe asks every rule --
+and a plan whose check is over the budget is refused the same way, by name, with
+nothing probed. The probes are then made one at a time, and one request probes
+the plan once. A probe costs what the count counts: each rule is asked once
+whether it qualifies, with no sentence written to decide it, and a finding's
+sentence is written once, for the first probe that found it (F81).
+
+## What the HTTP door allows one request
+
+<!--gen:http_limits kind=1-->
+`MAX_BODY_BYTES` **1048576** bytes in a request body; `SOCKET_TIMEOUT_SECONDS` **30** seconds for any one read or write; `REQUEST_DEADLINE_SECONDS` **30** seconds to send a whole request; `MAX_HANDLER_THREADS` **64** requests handled at once.
+<!--/gen:http_limits-->
+
+A body larger than the first is answered 413 without being read, and a negative
+`Content-Length` is a 400 (F58). Each read and write waits at most the second,
+which closes a caller that stops sending; the whole request -- request line,
+headers and body -- must arrive within the third, however steadily its bytes
+come, and the connection is closed once it has passed (F83). A connection beyond
+the fourth is answered 503 at once, with a JSON `error`, and closed: busy, not
+refused -- nothing was read or priced, and the same request may be sent again.
+
 ## The pipeline
 
 <!--gen:stages kind=1-->
@@ -679,7 +711,7 @@ never failed is a decoration.
 | **F50** | Under either resolution mode a special that qualifies is never dearer than the time-based rate: the stay is priced through the whole pipeline both ways -- with the special, and by the time-based rate alone -- and charged the lower, a tie keeping the special. The breakdown says which way was used and what the other would have charged (`compared_minor`). Grace still prices a stay alone, `stated_order` no longer lets a dearer special replace the time-based charge (F63), and a stay the time-based rate alone cannot price is priced by the special. When the time-based rate is charged, every other special still has its line, as on the special's way: its own reason, or that it qualified and a cheaper special was compared instead -- never that one was applied. |
 | **F51** | A fill rule prices on how full the garage was AT ENTRY. It applies at its threshold and above and not one basis point below; it raises the charge for the time -- the total after the base and the caps, less any discount taken before it -- and nothing else, and a plan ordering it before another ADJUST rule does not load; its line says how full the garage was and by how much the charge rose, and below the threshold says it was not raised. A stay in a class it covers with no figure is refused with GAP_NO_OCCUPANCY_AT_ENTRY; a plan without one prices the same with or without the figure. Two fill rules applying to one stay are CONFLICT_OVERLAPPING_FILL_RULES whatever `adjust_order` says. A threshold, a percent or a figure out of range, not a whole number, or a bool is refused by name. |
 | **F52** | A VIP surcharge may be a percent of the stay's time-based charge -- the total after the base and the caps -- rounded the way the rule says, and never of another surcharge, so two surcharges total the same in any order. The flat form prices exactly as it did. A rule stating both forms, or a percent out of range, is refused by name. |
-| **F53** | `validate-plan` probes the occupancy axis of every fill rule: one basis point below each threshold, on it, and at 100% full, across every other axis, so two fill rules colliding only when the garage is full are reported before a stay is refused for it, and the finding names the figure that found it. A plan with no fill rule is probed exactly as before, and a missing figure is not reported as a gap in the plan. |
+| **F53** | `validate-plan` probes the occupancy axis of every fill rule: one basis point below each threshold, on it, and at 100% full, across every other axis -- each class at the lowest figure of each kind on that axis, figures reaching the same fill rules being one kind -- so two fill rules colliding only when the garage is full are reported before a stay is refused for it, and the finding names the figure that found it. A plan with no fill rule is probed exactly as before, and a missing figure is not reported as a gap in the plan. |
 | **F54** | A fill rule states the owner's two answers, `raises_specials` and `raises_vip_extra`, each "yes" or "no", and a rule that omits either or states anything else does not load, naming the field. `raises_specials` no leaves a charge a special priced unraised and says so; yes raises it. `raises_vip_extra` yes raises the space-class extra by the same percent on its own line; no leaves it as set. All four combinations, on each side of the threshold, price to the cent worked by hand, and flipping one answer moves the fee by exactly what that answer governs. |
 | **F55** | Where a discount and a fill rule both apply, the driver pays the CHEAPEST order, to the cent after rounding: the discounts first and the fill rule on what is left; the fill rule first; the discounts first with each part (time charge, space-class extra) carrying its share; and the fill rule between the specials that apply (between any two up to five, between kinds beyond). The plan's stated order does not decide the price. A tie charges the first of those, and one line says which order was charged and what the others would have charged. Every pair of the owner's two answers, a percent and a flat discount, each side of the threshold, prices to the cent worked by hand. |
 | **F56** | A cap counts only the days and weeks the car is in for more than zero time: an exit at exactly local midnight, at a 24-hour mark or at the start of a week adds no day or week, and one minute past it does. A week holds only its own days, so it costs no more than the daily max for the days the car is in it: at 30 a day and 100 a week, seven days and an hour is 100 + 4 by the hour and 100 + 30 for a flat price, not 100 twice. The two caps still compose in either order. |
@@ -691,11 +723,14 @@ never failed is a decoration.
 | **F61** | A long stay is priced in the memory of a short one. A cap finds the stay's days and weeks as it walks them and lists none of them, each day's or week's amount goes into a running tally, the base remembers only its last few answers, and a cap's line spells out a bounded number of runs of equal amounts, then says how many more there were and what they came to. The work still grows with the stay, by a step a day: ten years take ten times the work of one, and a century no more a day than a year. The engine refuses a stay longer than 90 days before any of this work (F62); these are measured with that limit lifted, so they hold for the caps whatever it is set to. |
 | **F62** | The longest stay the engine prices is 90 days of 24 hours, entry to exit (decided 2026-10-16). Exactly 90 days is priced; 90 days and one second is REFUSED with GAP_STAY_LONGER_THAN_MAX_STAY, a 422 naming the limit, at every door -- before the plan is read, before a day of the stay is walked and before a base is asked what it charged, so a stay of about ten thousand years is refused with no more work than one of 90 days and a second. It is elapsed time, so a clock change does not move it. The limit is one constant, `MAX_STAY_DAYS`, read at every use, and `validate-plan` answers it as `max_stay_minutes` for a rate setup to show. |
 | **F63** | The cheapest price always wins (decided 2026-10-16): where more than one price could apply to the same time, the car pays the cheapest, and whole-stay alternatives are compared (2026-10-17). A flat special is one price for the stay it covers, held to the max for each day and week the car is in, and is compared with the time-based rate's whole stay, each calendar day capped by the daily max and each week by the weekly max: with a 50 Friday-to-Sunday flat, a 30 daily max and an hourly rate that reaches 30 within a day, Saturday only is 30 and Friday 18:00 to Sunday 18:00 is 50. A stay past a special's exit limit is not covered by it. Two specials, or two time-based rates, are compared on the whole fee, caps and all -- a rate of 100 the first hour and 0.50 after beats one of 2 an hour over two days at 30 a day, 42 against 60 -- and the losing line gives both figures where the rules' own prices do not say why. Under `stated_order` the cheapest way is charged too, the time-based rate included. On every stay swept, the fee is the least of the fees each way charges on its own. Additive rules are not made a choice: a surcharge and a fixed increase are still added in full. |
-| **F64** | A quote prices each way once, and asks nothing again per way or per pair. With N ways that qualify -- specials and time-based rates -- the stay goes through the pipeline N + 1 times (once, with one way), which is F63 itself. Beside that, each rule is asked once a quote whether it qualifies, a rule is found by its id and two rules are never compared field by field, a special that did not qualify is asked for its line once, and a way at most three times. 400 qualifying specials beside 400 that do not, on a 90-day stay with a daily and a weekly max, are priced within a fixed time budget. No limit is set on the rules a plan may hold or the ways a stay may have. |
+| **F64** | A quote prices each way once, and asks nothing again per way or per pair. With N ways that qualify -- specials and time-based rates -- the stay goes through the pipeline N + 1 times (once, with one way), which is F63 itself. Beside that, each rule is asked once a quote whether it qualifies, a rule is found by its id and two rules are never compared field by field, a special that did not qualify is asked for its line once, and a way at most three times. 400 qualifying specials beside 400 that do not, on a 90-day stay with a daily and a weekly max, are priced within a fixed time budget. The rules a plan may hold are bounded only when it loads (F81), far above these 803; no limit is set on the ways a stay may have. |
 | **F6b** | And there is exactly ONE encoder. No surface re-implements the response bytes, so the two doors cannot drift the way they silently did. |
 | **F6c** | The CLI's payload is the route's payload BYTE FOR BYTE, with any terminal newline written outside it -- compared as bytes, never as decoded objects. |
 | **F7** | Registering a new rule type changes no existing plan's answer -- fee and breakdown byte-identical. |
 | **F8** | The fee is the sum of the breakdown's deltas, by construction. There is no second route to the total. |
+| **F81** | A plan is bounded when it loads, and its check is measured before it starts. A plan names at most `MAX_SPACE_CLASSES` space classes and holds at most `MAX_RULES` rules and `MAX_FILL_RULES` fill rules, and a window lists at most `MAX_DATES_PER_RULE` dates: one over is refused at load on every door, a 400 naming the field, and exactly the limit loads. The check probes one date of each kind -- alike in weekday, in the windows that name it and in what the clock does over the days a probe reaches -- and one space class of each kind -- covered by the same rules -- each at one occupancy figure of each kind -- reaching the same fill rules -- and finds exactly what probing every date, class and figure finds, each finding with the same first probe. Its work -- its probe stays, and what their rules cost to ask -- is worked out from the probe axes before one probe is built, and a plan whose check is over `MAX_CHECK_WORK` is refused, a 400 in the words a rate screen already shows, with no probe built; at the budget it is checked, and a real event garage's plan is checked well inside the time a plan save waits. The probes are made one at a time, in the order they always came, one request probes the plan once, and a window's dates are checked as a set and named in the order the plan states them. A probe costs what the count counts: each rule is asked once a probe whether it qualifies, with no sentence written to decide it, a rule's space classes are one lookup however many it lists, and a finding's sentence is written once, for the first probe that found it -- so, counted in calls, a check just under the budget does the same work per check for windows stating a thousand dates as for windows stating one. |
+| **F82** | A garage's tax sets are bounded, and checked for a shared instant in one pass. Inside `load_tax_sets`, so every caller of the loader is bounded alike: a statement holds at most `MAX_TAX_SETS` sets and a set at most `MAX_TAX_RULES_PER_SET` rules; one over is refused, a 400 naming the field on both doors and by the loader itself, and exactly the limit loads. Two sets taking effect at the same instant are found in one pass, by the instant, never by comparing every pair, and the refusal names the same two sets it always named. |
+| **F83** | A whole request has a deadline, and the HTTP door a bounded number of threads. A caller has `REQUEST_DEADLINE_SECONDS` to send its whole request -- request line, headers and body -- and the connection is closed once it has passed, however steadily the bytes were arriving; the per-read socket timeout stays beside it (F58), and a request sent in time is answered as before. At most `MAX_HANDLER_THREADS` requests are handled at once: a connection beyond them is answered 503 at once, with a JSON body, and closed, and the next one after a request ends is served as usual. |
 | **F8b** | A rule's only channel to the fee is a list of Lines. A malformed return is REFUSED by name, not left to crash inside the ledger. |
 | **F9** | The published contract is DERIVED, never transcribed. Every generated block matches the code, and every block that ASSERTS something about its values is proven to move when those values contradict it. |
 <!--/gen:guarantees-->
@@ -899,6 +934,18 @@ carrying one key, `tax_sets`, and hand its list to `load_tax_sets`, in
 set's `effective_from` as read and its `rule_count`, or 400 with `invalid` and the
 loader's own sentence naming the field. A caller that stores a garage's taxes
 stores what this door accepted, and nothing else judges them (F46).
+
+**How many sets, and how many taxes in one.**
+
+<!--gen:tax_limits kind=1-->
+`MAX_TAX_SETS` **1000** tax sets in one statement; `MAX_TAX_RULES_PER_SET` **100** rules in one set.
+<!--/gen:tax_limits-->
+
+Bounded inside `load_tax_sets`, so every caller of the loader is bounded alike.
+Each is far above any garage's statement, and one over is refused whole -- a 400
+with `invalid` and the sentence naming the field -- never read in part. Two sets
+taking effect at the same instant are found in one pass over the sets, and the
+refusal names the same two it always did (F82).
 
 `POST /v1/tax` and `rate-engine tax` take the same `tax_sets` and the three
 arguments `tax_lines` takes: `subtotal_minor`, `currency` and `at`. They answer
