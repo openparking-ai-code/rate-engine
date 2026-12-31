@@ -14,8 +14,9 @@
  *   check-no-real-data.js --self-test   prove the scan can fail
  */
 import { execFileSync } from 'node:child_process';
-import { readFileSync, writeFileSync, rmSync } from 'node:fs';
+import { readFileSync, writeFileSync, rmSync, realpathSync } from 'node:fs';
 import { createHash } from 'node:crypto';
+import { fileURLToPath } from 'node:url';
 
 const EMAIL = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g;
 
@@ -57,7 +58,7 @@ function trackedFiles() {
     .filter((f) => !SKIP.test(f));
 }
 
-function scanText(file, text) {
+export function scanText(file, text) {
   const problems = [];
   for (const match of text.match(EMAIL) ?? []) {
     const why = FORBIDDEN_DIGESTS.get(digestOf(match));
@@ -115,13 +116,25 @@ function selfTest() {
   }
 }
 
-if (process.argv[2] === '--self-test') process.exit(selfTest() ? 0 : 1);
+// Run as a script, by any path to this file (with or without .js). check-commit-emails.js imports
+// this file for scanText, the same rule for an address in a commit message, and an import runs
+// nothing.
+const runAsScript = Boolean(process.argv[1]) && [process.argv[1], `${process.argv[1]}.js`].some((file) => {
+  try {
+    return realpathSync(file) === fileURLToPath(import.meta.url);
+  } catch {
+    return false;
+  }
+});
+if (runAsScript) {
+  if (process.argv[2] === '--self-test') process.exit(selfTest() ? 0 : 1);
 
-const problems = scanRepo();
-if (problems.length > 0) {
-  console.error('\nREAL DATA IN THE REPOSITORY\n');
-  for (const p of problems) console.error(`  ${p.file}: ${p.value}  (${p.why})`);
-  console.error('\nFixtures, tests and docs use invented values. See docs/DATA_RETENTION.md.\n');
-  process.exit(1);
+  const problems = scanRepo();
+  if (problems.length > 0) {
+    console.error('\nREAL DATA IN THE REPOSITORY\n');
+    for (const p of problems) console.error(`  ${p.file}: ${p.value}  (${p.why})`);
+    console.error('\nFixtures, tests and docs use invented values. See docs/DATA_RETENTION.md.\n');
+    process.exit(1);
+  }
+  console.log(`${trackedFiles().length} tracked file(s) scanned; no real personal data.`);
 }
-console.log(`${trackedFiles().length} tracked file(s) scanned; no real personal data.`);

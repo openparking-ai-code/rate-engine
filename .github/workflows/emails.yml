@@ -2,6 +2,8 @@ name: Emails
 
 on:
   pull_request:
+    # edited: a new title is checked too.
+    types: [opened, synchronize, reopened, edited]
   push:
     branches: [main]
 
@@ -31,6 +33,16 @@ jobs:
           BASE: ${{ github.event.pull_request.base.sha }}
           HEAD: ${{ github.event.pull_request.head.sha }}
         run: node .github/scripts/check-commit-emails.js "$BASE..$HEAD"
+
+      - name: Check this pull request's title and branch
+        # A squash merge makes the title the commit's subject; a merge commit names the branch and
+        # carries the title. Both are read from the environment, never written into the script. It
+        # runs after a failed check of the commits too, so both results show.
+        if: ${{ !cancelled() && github.event_name == 'pull_request' }}
+        env:
+          TITLE: ${{ github.event.pull_request.title }}
+          BRANCH: ${{ github.event.pull_request.head.label }}
+        run: node .github/scripts/check-commit-emails.js --title "$TITLE" "$BRANCH"
 
       - name: Check the whole history
         if: github.event_name != 'pull_request'
